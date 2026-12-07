@@ -1,13 +1,14 @@
 // Copyright 2026 The Binius Developers
 
-//! ZK-wrapped verifier channel that delegates to a BaseFold ZK channel and an outer IOP verifier.
+//! ZK-wrapped verifier channel that delegates to a ZK opening channel and an outer IOP verifier.
 //!
-//! [`ZKWrappedVerifierChannel`] wraps a [`BaseFoldVerifierChannel`], behind a
-//! [`MergeVerifierChannel`] that commits each round's oracles as one, and an [`IOPVerifier`].
+//! [`ZKWrappedVerifierChannel`] wraps an IOP channel that opens the committed oracles (the
+//! PCS, `binius_iop::pcs::PcsVerifierChannel`), behind a [`MergeVerifierChannel`] that commits
+//! each round's oracles as one, and an [`IOPVerifier`].
 //! Inner-channel values flow through the wrapper as `CircuitElem`s backed by an
 //! [`InstanceGenerator`], which reconstructs the outer constraint system's public-input vector
-//! `[constants | inout | derived]` exactly as the prover's witness generator does — public-derived
-//! intermediate values are recomputed natively rather than tracked by the wrapper. [`finish()`]
+//! `[constants | inout]` exactly as the prover's witness generator does; values of operations over
+//! public inputs are recomputed natively. [`finish()`]
 //! hands that public vector to the outer verifier and runs it against the inner channel.
 //!
 //! [`finish()`]: ZKWrappedVerifierChannel::finish
@@ -15,14 +16,13 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use binius_core::word::Word;
-use binius_field::BinaryField;
+use binius_field::{BinaryField, Ghash128b};
 use binius_iop::{
-	basefold::channel::BaseFoldVerifierChannel,
 	channel::{
 		IOPVerifierChannel, OracleSpec, TransparentEvalFn,
 		merge::{MergeOracle, MergeVerifierChannel},
 	},
-	merkle_channel::MerkleIPVerifierChannel,
+	pcs::holo::SharedHoloState,
 };
 use binius_ip::channel::{
 	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
@@ -34,28 +34,28 @@ use binius_spartan_frontend::{
 
 use crate::{Error, IOPVerifier, wrapper::circuit_elem::CircuitElem};
 
-/// A verifier channel that wraps a merged [`BaseFoldVerifierChannel`] and an [`IOPVerifier`].
+/// A verifier channel that wraps a merged opening channel `C` and an [`IOPVerifier`].
 ///
 /// `Self::Elem = CircuitElem<F, InstanceGenerator>`. F values received or sampled from the inner
 /// channel are written into the [`InstanceGenerator`]'s public segment as inout wires (in the same
 /// order the symbolic
 /// [`IronSpartanBuilderChannel`](super::builder_channel::IronSpartanBuilderChannel) allocates
-/// them); arithmetic over public values produces derived public values, and mixing with a precommit
-/// key (as `recv_one` arranges via `inout - key`) yields a value-less private result.
+/// them); arithmetic over public values carries its value, and mixing with a precommit key (as
+/// `recv_one` arranges via `inout - key`) yields a value-less result.
 ///
 /// `transparent` closures supplied to [`IOPVerifierChannel::verify_oracle_relation`] must depend
 /// only on public inputs (constants and sampled challenges), never on private ones — that method
 /// panics otherwise.
-pub struct ZKWrappedVerifierChannel<'a, F, Channel>
+pub struct ZKWrappedVerifierChannel<'a, F, C>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem = F>,
+	C: IOPVerifierChannel<F, Elem = F>,
 {
-	inner_channel: MergeVerifierChannel<'a, F, BaseFoldVerifierChannel<'a, F, Channel>>,
+	inner_channel: MergeVerifierChannel<'a, F, C>,
 	outer_verifier: &'a IOPVerifier<F>,
 	precommit_oracle: MergeOracle,
 	/// Reconstructs the outer public-input vector as the channel replays the inner verifier;
-	/// `build()` yields the `[constants | inout | derived]` segment for the outer verify.
+	/// `build()` yields the `[constants | inout]` segment for the outer verify.
 	instance_gen: Rc<RefCell<InstanceGenerator<F>>>,
 	/// Allocators for the InOut and Precommit segments. They live here, not on the
 	/// [`InstanceGenerator`], because allocating wires in interaction order is the channel's job;
@@ -69,10 +69,10 @@ where
 	n_outer_suffix_oracles: usize,
 }
 
-impl<'a, F, Channel> ZKWrappedVerifierChannel<'a, F, Channel>
+impl<'a, F, C> ZKWrappedVerifierChannel<'a, F, C>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem = F>,
+	C: IOPVerifierChannel<F, Elem = F>,
 {
 	/// Creates a new ZK-wrapped verifier channel.
 	///
@@ -93,7 +93,7 @@ where
 	/// Panics if the channel's oracle specs do not match the expected layout
 	/// `[outer_precommit, inner..., outer_private, outer_mask]`.
 	pub fn new(
-		mut inner_channel: MergeVerifierChannel<'a, F, BaseFoldVerifierChannel<'a, F, Channel>>,
+		mut inner_channel: MergeVerifierChannel<'a, F, C>,
 		outer_verifier: &'a IOPVerifier<F>,
 		outer_layout: Arc<WitnessLayout<F>>,
 	) -> Result<Self, Error> {
@@ -163,18 +163,19 @@ where
 		CircuitElem::wire(&self.instance_gen, public_wire)
 	}
 
-	/// Consumes the channel and runs the outer verifier.
+	/// Consumes the channel, runs the outer verifier, then hands the opening channel to
+	/// `run_opening`.
 	///
-	/// Reads the outer public-input vector `[constants | inout | derived]` from the
+	/// Reads the outer public-input vector `[constants | inout]` from the
 	/// [`InstanceGenerator`] and runs [`IOPVerifier::verify`] against the inner channel.
-	pub fn finish(self) -> Result<(), Error> {
-		// The instance generator produced every public value (inout + alive-derived) as the inner
-		// verifier ran, so the public segment is already final here — read it by borrow. We must
-		// NOT consume the generator: the oracle relations queued onto `inner_channel` carry
-		// transparent closures that still hold (`Weak`) references to it, and opening them in
-		// `inner_channel.finish()` evaluates those closures. They only allocate dead derived wires
-		// (ids past the layout's count, so `layout.get` returns `None` and nothing is written), so
-		// the public vector read here stays correct.
+	/// `run_opening` runs the combined opening while the generator is still alive (see below).
+	pub fn finish<R>(self, run_opening: impl FnOnce(C) -> R) -> Result<R, Error> {
+		// The instance generator wrote every inout value as the inner verifier ran, so the public
+		// segment is already final here — read it by borrow. We must NOT consume the generator:
+		// the oracle relations queued onto `inner_channel` carry transparent closures that still
+		// hold (`Weak`) references to it, and opening them in `inner_channel.finish()` evaluates
+		// those closures. Their operations write no public slot, so the public vector read here
+		// stays correct.
 		let public = self.instance_gen.borrow().public().to_vec();
 
 		let mut inner_channel = self.inner_channel;
@@ -183,15 +184,38 @@ where
 		// Both the inner and outer proofs queued their oracle relations onto `inner_channel`; run
 		// the single combined opening over all committed oracles now. `instance_gen` stays alive in
 		// `self` for the duration, so the transparent closures' `Weak` upgrades succeed.
-		inner_channel.into_inner().finish()?;
-		Ok(())
+		Ok(run_opening(inner_channel.into_inner()))
 	}
 }
 
-impl<'a, F, Channel> IPVerifierChannel<F> for ZKWrappedVerifierChannel<'a, F, Channel>
+impl<'a, C> ZKWrappedVerifierChannel<'a, Ghash128b, C>
+where
+	C: IOPVerifierChannel<Ghash128b, Elem = Ghash128b>,
+{
+	/// [`Self::finish`] with the outer proof verified by [`IOPVerifier::verify_holographic`]
+	/// which hands the opening its outer instance through `state`.
+	pub fn finish_holographic<R>(
+		self,
+		state: &SharedHoloState,
+		run_opening: impl FnOnce(C) -> R,
+	) -> Result<R, Error> {
+		let public = self.instance_gen.borrow().public().to_vec();
+		let mut inner_channel = self.inner_channel;
+		self.outer_verifier.verify_holographic(
+			self.precommit_oracle,
+			&public,
+			&mut inner_channel,
+			state,
+		)?;
+		// `instance_gen` stays alive in `self` while the opening reads the transparents.
+		Ok(run_opening(inner_channel.into_inner()))
+	}
+}
+
+impl<'a, F, C> IPVerifierChannel<F> for ZKWrappedVerifierChannel<'a, F, C>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem = F>,
+	C: IOPVerifierChannel<F, Elem = F>,
 {
 	type Elem = CircuitElem<F, InstanceGenerator<F>>;
 
@@ -242,10 +266,10 @@ where
 	}
 }
 
-impl<F, Channel> WordIPVerifierChannel<F> for ZKWrappedVerifierChannel<'_, F, Channel>
+impl<F, C> WordIPVerifierChannel<F> for ZKWrappedVerifierChannel<'_, F, C>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem = F, Word = Word>,
+	C: IOPVerifierChannel<F, Elem = F> + WordIPVerifierChannel<F, Word = Word>,
 {
 	type Word = Word;
 
@@ -276,12 +300,28 @@ where
 			.map(|value| self.alloc_inout_elem(value))
 			.collect()
 	}
+
+	fn eval_public_words(
+		&mut self,
+		constants: &[Word],
+		inout: &[Word],
+		r_j: &[Self::Elem],
+		r_y: &[Self::Elem],
+	) -> Self::Elem {
+		// Fill the symbolic phase's packed statement wires by bit placement; the evaluation itself
+		// is private to the wrapper circuit.
+		let packed = pack_words_concrete::<F, F>(inout)
+			.into_iter()
+			.map(|value| self.alloc_inout_elem(value))
+			.collect::<Vec<_>>();
+		super::eval_public_words(constants, &packed, inout.len(), r_j, r_y)
+	}
 }
 
-impl<'a, F, Channel> IOPVerifierChannel<F> for ZKWrappedVerifierChannel<'a, F, Channel>
+impl<'a, F, C> IOPVerifierChannel<F> for ZKWrappedVerifierChannel<'a, F, C>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem = F>,
+	C: IOPVerifierChannel<F, Elem = F>,
 {
 	type Oracle = MergeOracle;
 
@@ -320,32 +360,55 @@ where
 		let decrypted_value = self.inner_channel.recv_one()?;
 		let decrypted_claim = self.alloc_inout_elem(decrypted_value);
 		self.assert_zero(claim - decrypted_claim)?;
-
-		// Wrap the sumcheck challenge coordinates for the transparent closure (which expects
-		// `CircuitElem`s). The closure can do further arithmetic; results are required to be
-		// value-known (public), never private.
-		//
-		// HACK: the coordinates are sampled challenges, so they are wrapped as `Constant`s
-		// rather than builder-backed wires. This frees the closure from holding a reference to
-		// the instance generator, and is sound only because the symbolic outer circuit
-		// (`IronSpartanBuilderChannel`) never invokes the transparent closure — it attests only
-		// `claim == decrypted_claim`, with the transparent evaluation performed out of circuit.
-		// This F->CircuitElem->F bridge should eventually be replaced by an F-level transparent
-		// evaluator.
-		let eval_fn = move |vals: &[F]| {
-			let wrapped_vals = vals
-				.iter()
-				.map(|val| CircuitElem::Constant(*val))
-				.collect::<Vec<_>>();
-
-			match transparent(&wrapped_vals) {
-				CircuitElem::Constant(val) => val,
-				CircuitElem::Wire { wire, .. } => wire.value().expect(
-					"precondition: the transparent polynomial evaluation must depend only on known values (constants or sampled challenges)",
-				),
-			}
-		};
-		self.inner_channel
-			.verify_oracle_relation(oracle, Box::new(eval_fn), decrypted_value)
+		self.inner_channel.verify_oracle_relation(
+			oracle,
+			native_transparent(transparent),
+			decrypted_value,
+		)
 	}
+
+	fn verify_oracle_relation_scaled(
+		&mut self,
+		oracle: Self::Oracle,
+		transparent: TransparentEvalFn<Self::Elem>,
+		claim: Self::Elem,
+		scale: Self::Elem,
+	) -> Result<(), binius_iop::channel::Error> {
+		// The target arrives in the clear as one inout wire, as the symbolic channel allocates it;
+		// the wrapper circuit checks `claim == scale · target`.
+		let target_value = self.inner_channel.recv_one()?;
+		let target = self.alloc_inout_elem(target_value);
+		self.assert_zero(claim - scale * target)?;
+		self.inner_channel.verify_oracle_relation(
+			oracle,
+			native_transparent(transparent),
+			target_value,
+		)
+	}
+}
+
+/// Evaluates a transparent over the inner channel's field values.
+///
+/// HACK: the coordinates are sampled challenges, so they are wrapped as `Constant`s rather than
+/// builder-backed wires. This frees the closure from holding a reference to the instance
+/// generator, and is sound only because the symbolic outer circuit (`IronSpartanBuilderChannel`)
+/// never invokes the transparent closure — it attests only the claim, with the transparent
+/// evaluation performed out of circuit. Every value the closure reads must be known to the
+/// verifier (constants or sampled challenges).
+fn native_transparent<F: BinaryField>(
+	transparent: TransparentEvalFn<CircuitElem<F, InstanceGenerator<F>>>,
+) -> TransparentEvalFn<F> {
+	Box::new(move |vals: &[F]| {
+		let wrapped_vals = vals
+			.iter()
+			.map(|val| CircuitElem::Constant(*val))
+			.collect::<Vec<_>>();
+
+		match transparent(&wrapped_vals) {
+			CircuitElem::Constant(val) => val,
+			CircuitElem::Wire { wire, .. } => wire.value().expect(
+				"precondition: the transparent polynomial evaluation must depend only on known values (constants or sampled challenges)",
+			),
+		}
+	})
 }

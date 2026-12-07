@@ -32,7 +32,7 @@ pub trait CanSampleBits<T> {
 }
 
 pub fn sample_bits_reader<Reader: Buf>(mut reader: Reader, bits: usize) -> u32 {
-	let bits = bits.min(u32::BITS as usize);
+	assert!(bits <= u32::BITS as usize, "precondition: bits must be at most 32");
 
 	let bytes_to_sample = size_of::<u32>();
 
@@ -43,4 +43,25 @@ pub fn sample_bits_reader<Reader: Buf>(mut reader: Reader, bits: usize) -> u32 {
 	let unmasked = u32::from_le_bytes(bytes);
 	let mask = 1u32.checked_shl(bits as u32).map_or(u32::MAX, |x| x - 1);
 	mask & unmasked
+}
+
+/// Reads eight bytes as a little-endian `u64` and masks it to its low `bits` bits.
+pub fn sample_bits_reader_wide<Reader: Buf>(mut reader: Reader, bits: usize) -> u64 {
+	assert!(bits <= u64::BITS as usize, "precondition: bits must be at most 64");
+
+	let mut bytes = [0u8; size_of::<u64>()];
+	reader.copy_to_slice(&mut bytes);
+
+	let mask = 1u64.checked_shl(bits as u32).map_or(u64::MAX, |x| x - 1);
+	mask & u64::from_le_bytes(bytes)
+}
+
+/// The proof-of-work sample: four bytes for `bits <= 32` (the upstream sampler), eight bytes for
+/// `32 < bits <= 64`.
+pub fn sample_grind_bits<Reader: Buf>(reader: Reader, bits: usize) -> u64 {
+	if bits <= u32::BITS as usize {
+		u64::from(sample_bits_reader(reader, bits))
+	} else {
+		sample_bits_reader_wide(reader, bits)
+	}
 }

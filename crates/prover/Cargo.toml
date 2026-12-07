@@ -20,8 +20,10 @@ binius-ip-prover = { path = "../ip-prover", default-features = false }
 binius-math = { path = "../math" }
 binius-spartan-frontend = { path = "../spartan-frontend" }
 binius-spartan-prover = { path = "../spartan-prover", default-features = false }
+binius-spartan-verifier = { path = "../spartan-verifier", default-features = false }
 binius-transcript = { path = "../transcript" }
 binius-verifier = { path = "../verifier" }
+binius-holo-prover = { path = "../holo-prover" }
 binius-utils = { path = "../utils" }
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 bytes.workspace = true
@@ -52,10 +54,6 @@ harness = false
 
 [[bench]]
 name = "batch_quadratic_mle"
-harness = false
-
-[[bench]]
-name = "bitand"
 harness = false
 
 [[bench]]
@@ -92,3 +90,5 @@ harness = false
 
 [features]
 default = []
+# `ZKProver::with_kat_mutation`: KATs only, never a prover build.
+test-grinds = ["binius-iop-prover/test-grinds", "binius-verifier/test-grinds"]

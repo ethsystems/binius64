@@ -105,8 +105,17 @@ pub fn fold_constraints<A: Allocator, F: Field, P: PackedField<Scalar = F>>(
 	r_x_tensor: &[F],
 ) -> FieldVec<P, A> {
 	// Batching powers for the three operands
-	let lambda_powers = [F::ONE, lambda, lambda.square()];
+	fold_constraints_weighted(alloc, transposed, [F::ONE, lambda, lambda.square()], r_x_tensor)
+}
 
+/// [`fold_constraints`] with the three operands weighted by `weights` (A, B, C) instead of the
+/// powers of one challenge: the o-batching of the holographic prover passes `eq(o, op)`.
+pub fn fold_constraints_weighted<A: Allocator, F: Field, P: PackedField<Scalar = F>>(
+	alloc: &A,
+	transposed: &WiringTranspose,
+	lambda_powers: [F; 3],
+	r_x_tensor: &[F],
+) -> FieldVec<P, A> {
 	let segment_size = transposed.size();
 	let log_size = transposed.log_size();
 	let len = 1 << log_size.saturating_sub(P::LOG_WIDTH);

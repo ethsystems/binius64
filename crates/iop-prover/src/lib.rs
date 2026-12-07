@@ -31,3 +31,5 @@ pub mod fri;
 pub mod logup_star;
 pub mod merkle_channel;
 pub mod merkle_tree;
+pub mod pcs;
+pub mod prover_rand;

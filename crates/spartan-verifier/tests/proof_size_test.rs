@@ -72,8 +72,9 @@ fn test_ip_proof_size() {
 	// would send it. `size_tracking_matches_real_proof_bytes` in the prover crate pins the count
 	// against an honest transcript.
 	//
-	// The power chain x^2..x^7 is public-derivable (x and y are inout), so those wires are
-	// `Derived` and emit no mul constraints — only `assert_eq(x^7, y)` survives.
+	// The power chain x^2..x^7 is computed in private wires with its mul
+	// constraints, though x and y are inout. The mask g' has one variable more than the Libra
+	// buffer (its odd embedding).
 	//
 	// This circuit commits three oracles with no challenge between them, so they form one round
 	// and are committed and opened as one oracle.
@@ -82,5 +83,5 @@ fn test_ip_proof_size() {
 	// eight multiplication constraints rather than four. That extra variable costs one mulcheck
 	// round. A circuit with real constraints absorbs the two extra ones without moving the
 	// power-of-two rounding at all.
-	assert_eq!(proof_size, 61680, "proof size regression");
+	assert_eq!(proof_size, 77376, "proof size regression");
 }

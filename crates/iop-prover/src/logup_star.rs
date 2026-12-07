@@ -686,10 +686,12 @@ mod tests {
 			BaseFoldProverCompiler::<BP, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(Chal::default());
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, Chal, _, _>(
 				&mut prover_transcript,
-				StdRng::seed_from_u64(8),
+				&masks,
 				GlobalAllocator,
 			);
 
@@ -741,11 +743,12 @@ mod tests {
 			BaseFoldProverCompiler::<BP, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(Chal::default());
-		let prover_channel_rng = StdRng::seed_from_u64(8);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, Chal, _, _>(
 				&mut prover_transcript,
-				prover_channel_rng,
+				&masks,
 				GlobalAllocator,
 			);
 

@@ -5,27 +5,24 @@ use std::iter;
 
 use binius_core::word::Word;
 use binius_field::{BinaryField, Field, field::FieldOps};
-use binius_iop::{
-	channel::IOPVerifierChannel,
-	logup_star::{self, TransparentTableLookup},
-};
 use binius_ip::{
 	channel::IPVerifierChannel,
-	logup_star::{LookerClaim, TableLookup},
 	prodcheck::{self, MultilinearEvalClaim},
 	sumcheck::{BatchSumcheckOutput, batch_verify},
 };
 use binius_math::{
-	multilinear::{eq::eq_ind, evaluate::evaluate_inplace_scalars},
+	multilinear::{
+		eq::{eq_ind, eq_ind_partial_eval_scalars},
+		evaluate::evaluate_inplace_scalars,
+	},
 	univariate::evaluate_univariate,
 };
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
 use super::{
 	common::{
-		IntMulOutput, LIMB_BITS, LOG_N_LIMBS, N_LIMB_COLUMNS, N_LIMBS, Phase1Output, Phase2Output,
-		Phase3Output, Phase4Output, eval_power_table_mle, frobenius_twist, limb_column_twists,
-		twist_limb_claim,
+		IntMulOutput, Phase1Output, Phase2Output, Phase3Output, Phase4Output, fixed_base_powers,
+		frobenius_twist,
 	},
 	error::Error,
 };
@@ -161,15 +158,15 @@ where
 	})
 }
 
-/// Verify Phase 4: the GKR product trees for $\widetilde{a}$, $\widetilde{c}_{\textsf{lo}}$, and
-/// $\widetilde{c}_{\textsf{hi}}$, reduced to per-limb evaluation claims.
+/// Verify Phase 4S (Tail-S, spec §4.5.5): the GKR product trees for $\widetilde{a}$,
+/// $\widetilde{c}_{\textsf{lo}}$ and $\widetilde{c}_{\textsf{hi}}$ over their fixed-base bit
+/// leaves.
 ///
-/// Each tree's leaf layer is the concatenation of its `N_LIMBS` limb columns. A single batched
-/// prodcheck over the three trees (batched with $\lceil \log_2 3 \rceil = 2$ selector variables)
-/// runs the all-but-last reduction layer; the final (widest) layer of each tree is then proven by
-/// a batched bivariate-product sumcheck seeded by the three per-tree reduced claims. The prover
-/// sends the per-limb evaluations at the shared content point, which the verifier binds to the
-/// final-layer sumcheck by recombining each tree's two leaf halves via `eq(r_limb)`.
+/// Tree `t` has the leaf layer $V_t(x, i) = 1 + (h_t^{2^i} - 1) \cdot z_t[x, i]$ over the content
+/// index `x` and the bit index `i` (high), with $h_a = h_{lo} = g$ and $h_{hi} = g^{2^{64}}$, so
+/// its root is $h_t^{z_t[x]}$. One batched prodcheck over the three trees (padded to four with a
+/// zero tree, selected by 2 variables) reduces the three root claims at the Phase-3 point to one
+/// claim on the stacked leaves at `(s', r_3, ρ)`.
 fn verify_phase_4<F, C>(
 	eval_point: &[C::Elem],
 	a_root_eval: C::Elem,
@@ -198,55 +195,29 @@ where
 		point: [selector, eval_point.to_vec()].concat(),
 	};
 
-	// Run the batched prodcheck verification over all LOG_N_LIMBS layers.
-	let output_claim = prodcheck::verify(LOG_N_LIMBS, claim, channel)?;
+	let output_claim = prodcheck::verify(Word::LOG_BITS, claim, channel)?;
 
-	// The reduced point is [selector (log_n_trees), r_content (n_vars), r_limb (LOG_N_LIMBS)]:
-	//  - selector: the batching coordinates for the three trees, reduced through the selector
-	//    rounds,
-	//  - r_content: the shared point at which the limb columns are claimed,
-	//  - r_limb: the limb-index coordinates of each tree's leaf layer.
-	assert_eq!(output_claim.point.len(), log_n_trees + n_vars + LOG_N_LIMBS);
+	// The reduced point is [s' (log_n_trees), r_3 (n_vars), ρ (Word::LOG_BITS)].
+	assert_eq!(output_claim.point.len(), log_n_trees + n_vars + Word::LOG_BITS);
 	let (selector_point, rest) = output_claim.point.split_at(log_n_trees);
-	let (r_content, r_limb) = rest.split_at(n_vars);
-
-	// The prover sends the per-limb evaluations at r_content for each tree. Each tree's leaf
-	// multilinear stacks its limb columns over the limb coordinates, so its evaluation is the
-	// eq(r_limb)-fold of the per-limb evals; the batched output claim is the eq(selector)-weighted
-	// combination of the tree evaluations (the padding tree slot is zero).
-	let a_limb_evals = channel.recv_many(N_LIMBS)?;
-	let c_lo_limb_evals = channel.recv_many(N_LIMBS)?;
-	let c_hi_limb_evals = channel.recv_many(N_LIMBS)?;
-
-	let tree_eval = |limb_evals: &[C::Elem]| evaluate_inplace_scalars(limb_evals.to_vec(), r_limb);
-	let per_tree = vec![
-		tree_eval(&a_limb_evals),
-		tree_eval(&c_lo_limb_evals),
-		tree_eval(&c_hi_limb_evals),
-		C::Elem::zero(),
-	];
-	let combined = evaluate_inplace_scalars(per_tree, selector_point);
-	channel.assert_zero(combined - output_claim.eval)?;
+	let (r_content, rho) = rest.split_at(n_vars);
 
 	Ok(Phase4Output {
+		selector: selector_point.to_vec(),
 		eval_point: r_content.to_vec(),
-		a_limb_evals,
-		c_lo_limb_evals,
-		c_hi_limb_evals,
+		rho: rho.to_vec(),
+		leaf_eval: output_claim.eval,
 	})
 }
 
-/// Verify Phase 5: the logup* fixed-base exponentiation lookup, $\widetilde{b}$ rerandomization,
-/// and parity zerocheck.
+/// Verify Phase 5S (Tail-S): the leaf claim of Phase 4S, the $\widetilde{b}$ rerandomization and
+/// the parity zerocheck, brought to one point by one batched sumcheck.
 ///
-/// The per-limb claims from Phase 4 are Frobenius-twisted onto the shared table of generator
-/// powers `i ↦ g^i`, batched to a single stacked lookup claim, and read from the table via a
-/// committed logup* reduction. The table is succinct, so the reduction's transparent variant runs:
-/// the pushforward oracle carries both its claims into the channel opening, one against `eq_z` and
-/// one against the table's own MLE, and no table claim is left over. The reduced index claims are
-/// carried into a final batched sumcheck — together with the $\widetilde{b}(r_I^b, \cdot)$
-/// rerandomization and the parity zerocheck $a_0 \cdot b_0 = c_{\textsf{lo},0}$ — that brings every
-/// output claim to one shared point.
+/// The stacked leaf claim `L*` at `(s', r_3, ρ)` is
+/// $\sum_{t<3} eq(s', t) + \sum_x eq(r_3, x) \sum_{t<3, i} w_{t,i} z_{t,i}(x)$ with
+/// $w_{t,i} = eq(s', t) \cdot eq(ρ, i) \cdot (h_t^{2^i} - 1)$, since the leaves are affine in the
+/// bits. Its bit part `c* = L* - Σ_{t<3} eq(s', t)` is batched with the zero claim of
+/// `a_0·b_0 - c_lo,0` and the claim `b(r_I^b, r_2)`, all as sumchecks over the content variables.
 fn verify_phase_5<F, C>(
 	phase_4_output: &Phase4Output<C::Elem>,
 	b_eval_point: &[C::Elem],
@@ -256,68 +227,18 @@ fn verify_phase_5<F, C>(
 ) -> Result<IntMulOutput<C::Elem>, Error>
 where
 	F: BinaryField,
-	C: IOPVerifierChannel<F>,
+	C: IPVerifierChannel<F>,
 	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
 	let n_vars = b_eval_point.len();
 	assert_eq!(phase_4_output.eval_point.len(), n_vars);
 
-	// Twist the per-limb claims onto the shared table: column (t, l) is the Frobenius power
-	// φ^{twist} of the looked-up column U_{t,l}(x) = T[e_{t,l}(x)], so its claim becomes a claim on
-	// U_{t,l} at the twisted point.
-	let twists = limb_column_twists();
-	let limb_evals = [
-		&phase_4_output.a_limb_evals,
-		&phase_4_output.c_lo_limb_evals,
-		&phase_4_output.c_hi_limb_evals,
-	];
-	let twisted_claims = iter::zip(&twists, limb_evals.into_iter().flatten())
-		.map(|(&twist, eval)| twist_limb_claim(twist, &phase_4_output.eval_point, eval.clone()))
-		.collect::<Vec<_>>();
+	let one = C::Elem::one();
+	let tree_ones = vec![one.clone(), one.clone(), one, C::Elem::zero()];
+	let c_star = phase_4_output.leaf_eval.clone()
+		- evaluate_inplace_scalars(tree_ones, &phase_4_output.selector);
 
-	// Read the N_LIMB_COLUMNS looked-up columns from the shared table via the committed multi-
-	// looker logup* reduction. The pushforward oracle is received inside; its opening relations are
-	// returned to the caller. The reduction returns one index claim per column, all at the shared
-	// content point.
-	let looker_claims = twisted_claims
-		.iter()
-		.map(|(twisted_point, twisted_eval)| LookerClaim {
-			eval_point: twisted_point,
-			eval_claim: twisted_eval.clone(),
-		})
-		.collect::<Vec<_>>();
-	let log_cols = log2_ceil_usize(N_LIMB_COLUMNS);
-	// The power table is succinct, so the transparent reduction runs: it weighs the pushforward
-	// against the table's own MLE in the oracle opening rather than through a sumcheck, which
-	// leaves no table claim to check here. Every limb column reads that one shared table.
-	let logup_proof = logup_star::verify_transparent::<F, C>(
-		[TransparentTableLookup {
-			lookup: TableLookup {
-				n_vars: LIMB_BITS,
-				lookers: looker_claims,
-			},
-			table_eval: Box::new(eval_power_table_mle::<F, C::Elem>),
-		}],
-		channel,
-	)?;
-	let [column_index_evals] = logup_proof.index_eval_claims.as_slice() else {
-		unreachable!("the reduction runs over the one power table")
-	};
-
-	// The reduction hands back the per-column embedded-index claims directly, all at the shared
-	// content point (padding columns read row 0, whose embedding is zero).
-	let index_content_point = logup_proof.index_eval_point.as_slice();
-	let mut padded_column_evals = column_index_evals.clone();
-	padded_column_evals.resize(1 << log_cols, C::Elem::zero());
-
-	// Collapse the per-column claims into a single claim on the eq(ρ)-folded column V by sampling
-	// ρ, so the final unification runs over the content variables only.
-	let rho = channel.sample_many(log_cols);
-	let folded_index_claim = evaluate_inplace_scalars(padded_column_evals, &rho);
-
-	// Final unification: one batched sumcheck brings the folded index claim, the recombined b
-	// exponent claim, and the parity zerocheck to a shared output point.
-	let evals = [folded_index_claim, C::Elem::zero(), b_recomb];
+	let evals = [c_star, C::Elem::zero(), b_recomb];
 	let BatchSumcheckOutput {
 		batch_coeff,
 		mut challenges,
@@ -332,25 +253,23 @@ where
 	let c_hi_evals = channel.recv_array::<{ Word::BITS }>()?;
 	let b_evals = channel.recv_array::<{ Word::BITS }>()?;
 
-	// Bind the per-bit evals to the folded index claim. The index entries are the GF(2)-linear
-	// embeddings iota(e_{t,l}) = Σ_u basis(u) · bit_u(e_{t,l}), and bit u of limb l is bit
-	// (LIMB_BITS·l + u) of the word, so each column's MLE is a fixed basis-weighted combination of
-	// the word's per-bit column MLEs.
-	let per_word_evals = [&a_evals, &c_lo_evals, &c_hi_evals];
-	let mut column_evals = (0..N_LIMB_COLUMNS)
-		.map(|j| {
-			let (tree, limb) = (j / N_LIMBS, j % N_LIMBS);
-			(0..LIMB_BITS)
-				.map(|u| {
-					let basis = F::basis(u);
-					per_word_evals[tree][limb * LIMB_BITS + u].clone() * C::Elem::from(basis)
+	// Σ_{t<3, i} w_{t,i} · α_{t,i}(r_out), with the trees in [a, c_lo, c_hi] order.
+	let selector_weights = eq_ind_partial_eval_scalars(&phase_4_output.selector);
+	let bit_weights = eq_ind_partial_eval_scalars(&phase_4_output.rho);
+	let fixed_base_evals = [&a_evals, &c_lo_evals, &c_hi_evals]
+		.into_iter()
+		.enumerate()
+		.map(|(tree, per_bit_evals)| {
+			let bit_sum = iter::zip(fixed_base_powers::<F>(tree), &bit_weights)
+				.zip(per_bit_evals)
+				.map(|((power, weight), eval)| {
+					weight.clone() * C::Elem::from(power - F::ONE) * eval.clone()
 				})
-				.fold(C::Elem::zero(), |acc, term| acc + term)
+				.sum::<C::Elem>();
+			selector_weights[tree].clone() * bit_sum
 		})
-		.collect::<Vec<_>>();
-	column_evals.resize(1 << log_cols, C::Elem::zero());
-	let folded_index_eval = evaluate_inplace_scalars(column_evals, &rho);
-	let expected_index_eval = eq_ind(index_content_point, r_out) * folded_index_eval;
+		.sum::<C::Elem>();
+	let expected_fixed_base_eval = eq_ind(&phase_4_output.eval_point, r_out) * fixed_base_evals;
 
 	let b_eq_eval = eq_ind(b_eval_point, r_out);
 
@@ -376,7 +295,7 @@ where
 	let expected_b_rerand_eval = b_eq_eval * &b_at_rx;
 
 	let expected_unbatched_evals = [
-		expected_index_eval,
+		expected_fixed_base_eval,
 		expected_overflow_eval,
 		expected_b_rerand_eval,
 	];
@@ -452,33 +371,26 @@ where
 ///   K^k$ and collapses the $2^k$ exponent claims into a single claim $\widetilde{b}(r_I^b, r) =
 ///   \sum_i \textsf{eq}(r_I^b, i) \cdot \widetilde{b}(i, r)$, carried into Phases 4 and 5.
 ///
-/// - **Phase 4 — GKR on $\widetilde{a}$, $\widetilde{c}_{\textsf{lo}}$,
-///   $\widetilde{c}_{\textsf{hi}}$, down to per-limb claims:** Each exponent word splits into
-///   `N_LIMBS` limbs, so each of the three constant-base exponentiations factors as a product of
-///   `N_LIMBS` limb columns. A batched GKR product check over the three (depth-`LOG_N_LIMBS`) trees
-///   reduces the root claims to one evaluation claim per limb column at a shared content point.
+/// - **Phase 4S (Tail-S, spec §4.5.5) — GKR on $\widetilde{a}$, $\widetilde{c}_{\textsf{lo}}$,
+///   $\widetilde{c}_{\textsf{hi}}$ down to their fixed-base bit leaves:** a batched GKR product
+///   check over the three depth-6 trees, whose leaves are $1 + (h_t^{2^i} - 1) \cdot z_t[x, i]$,
+///   reduces the root claims to one claim on the stacked leaves.
 ///
-/// - **Phase 5 — logup* lookup + $\widetilde{b}$ rerandomization + parity check:** Limb column $(t,
-///   l)$ is the Frobenius power $\varphi^{ws}$ of the looked-up column $T[e_{t,l}(\cdot)]$ over the
-///   shared table $T\colon i \mapsto g^i$ of $2^w$ generator powers (where $w$ is the limb bit
-///   width). The per-limb claims are Frobenius-twisted onto $T$, batched to one stacked lookup
-///   claim, and reduced via committed logup* ([Soukhanov25]): the pushforward oracle is committed
-///   mid-protocol and its two opening relations returned to the caller, the second weighing it
-///   against the table's succinct product-of-selects MLE, so the table needs no claim of its own;
-///   the index claim is bound to the per-bit output evals in a final batched sumcheck, together
-///   with (a) a single-claim rerandomization of the recombined $\widetilde{b}(r_I^b, \cdot)$
-///   exponent claim from Phase 3 and (b) a zerocheck verifying $a_0 \cdot b_0 = c_{\textsf{lo},0}$
-///   (least significant bits), ruling out the wraparound edge case.
+/// - **Phase 5S — leaf claim + $\widetilde{b}$ rerandomization + parity check:** one batched
+///   sumcheck brings the leaves' bit part, a single-claim rerandomization of the recombined
+///   $\widetilde{b}(r_I^b, \cdot)$ exponent claim from Phase 3 and a zerocheck verifying $a_0 \cdot
+///   b_0 = c_{\textsf{lo},0}$ (least significant bits, ruling out the wraparound edge case) to one
+///   point, where the prover sends the per-bit evaluations.
 ///
-/// [Soukhanov25]: <https://eprint.iacr.org/2025/946>
+/// No oracle is committed (Tail-S replaces upstream's logup* pushforward
+/// and its two clear targets).
 ///
 /// ### Output
 ///
 /// The protocol outputs evaluation claims on $\widetilde{a}_i$, $\widetilde{b}_i$,
 /// $\widetilde{c}_{\textsf{lo},i}$, $\widetilde{c}_{\textsf{hi},i}$ (for $i \in \{0, \ldots,
 /// 2^k - 1\}$) at a common $n$-dimensional evaluation point. The claims are passed to the shift
-/// reduction; the logup* pushforward commitment carries its two relations into the channel inside
-/// phase 5.
+/// reduction.
 ///
 /// ### Parameters
 ///
@@ -491,7 +403,7 @@ where
 pub fn verify<F, C>(n_vars: usize, channel: &mut C) -> Result<IntMulOutput<C::Elem>, Error>
 where
 	F: BinaryField,
-	C: IOPVerifierChannel<F>,
+	C: IPVerifierChannel<F>,
 	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
 	const {

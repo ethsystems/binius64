@@ -205,7 +205,7 @@ impl<T, Challenger_, F, H: ParallelHashSuite, A: Allocator> GrindingProverChanne
 	for ProverMerkleTranscriptChannel<T, Challenger_, F, H, A>
 where
 	T: BorrowMut<ProverTranscript<Challenger_>>,
-	Challenger_: Challenger + Clone,
+	Challenger_: Challenger + Clone + Send + Sync,
 {
 	fn grind(&mut self, bits: usize) -> u64 {
 		// Zero difficulty is not a grind, so no nonce goes out and the challenger does not move.

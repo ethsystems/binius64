@@ -5,7 +5,7 @@ use binius_field::Field;
 use binius_ip::mlecheck::mask_buffer_dimensions;
 pub use binius_spartan_frontend::constraint_system::BlindingInfo;
 use binius_spartan_frontend::constraint_system::{
-	ConstraintSystem, MulConstraint, Operand, Witness, WitnessIndex,
+	ConstraintSystem, MulConstraint, Operand, SegmentLayout, Witness, WitnessIndex, WitnessSegment,
 };
 use binius_utils::checked_arithmetics::{checked_log_2, log2_ceil_usize};
 
@@ -19,6 +19,8 @@ pub struct ConstraintSystemPadded<F: Field> {
 	inner: ConstraintSystem<F>,
 	precommit_len: usize,
 	private_len: usize,
+	precommit_layout: SegmentLayout,
+	private_layout: SegmentLayout,
 	blinding_info: BlindingInfo,
 	mul_constraints: Vec<MulConstraint<WitnessIndex>>,
 	/// Mask buffer dimensions (m_n, m_d) for the ZK mulcheck mask polynomial.
@@ -34,47 +36,48 @@ impl<F: Field> ConstraintSystemPadded<F> {
 	/// 3. Calculates the log_size based on witness requirements
 	/// 4. Computes mask buffer dimensions for the ZK mulcheck mask polynomial
 	pub fn new(cs: ConstraintSystem<F>, blinding_info: BlindingInfo) -> Self {
-		let mut mul_constraints = cs.mul_constraints().to_vec();
+		let precommit_layout = blinding_info.segment_layout(cs.n_precommit() as usize);
+		let private_layout = blinding_info.segment_layout(cs.n_private() as usize);
 
-		/// Adds dummy blinding constraints for a segment and returns its length with blinding.
-		fn add_blinding_constraints(
-			mul_constraints: &mut Vec<MulConstraint<WitnessIndex>>,
-			make_index: fn(u32) -> WitnessIndex,
-			n_circuit_wires: usize,
-			n_dummy_wires: usize,
-			n_dummy_constraints: usize,
-		) -> usize {
-			let dummy_base = n_circuit_wires + n_dummy_wires;
-			for i in 0..n_dummy_constraints {
-				let a = make_index((dummy_base + 3 * i) as u32);
-				let b = make_index((dummy_base + 3 * i + 1) as u32);
-				let c = make_index((dummy_base + 3 * i + 2) as u32);
+		// The compiled system names committed wires by logical index; move each to its position
+		// outside the segment's fill.
+		let place = |index: &WitnessIndex| match index.segment {
+			WitnessSegment::Public => *index,
+			WitnessSegment::Precommit => {
+				WitnessIndex::precommit(precommit_layout.position(index.index))
+			}
+			WitnessSegment::Private => WitnessIndex::private(private_layout.position(index.index)),
+		};
+		let place_operand = |operand: &Operand<WitnessIndex>| {
+			Operand::new(operand.wires().iter().map(place).collect())
+		};
+		let mut mul_constraints = cs
+			.mul_constraints()
+			.iter()
+			.map(|MulConstraint { a, b, c }| MulConstraint {
+				a: place_operand(a),
+				b: place_operand(b),
+				c: place_operand(c),
+			})
+			.collect::<Vec<_>>();
+
+		// Both committed segments have evaluations revealed in the clear, so both need dummy
+		// constraints to carry randomness into the wiring relation that masks them (Z5).
+		for (layout, make_index) in [
+			(&precommit_layout, WitnessIndex::precommit as fn(u32) -> WitnessIndex),
+			(&private_layout, WitnessIndex::private),
+		] {
+			for k in 0..blinding_info.n_dummy_constraints {
+				let [a, b, c] = [0, 1, 2].map(|wire| make_index(layout.dummy_position(k, wire)));
 				mul_constraints.push(MulConstraint {
 					a: Operand::from(a),
 					b: Operand::from(b),
 					c: Operand::from(c),
 				});
 			}
-
-			n_circuit_wires + n_dummy_wires + 3 * n_dummy_constraints
 		}
-
-		// Both committed segments have evaluations revealed in the clear, so both need dummy
-		// constraints to carry randomness into the wiring relation that masks them.
-		let precommit_len = add_blinding_constraints(
-			&mut mul_constraints,
-			WitnessIndex::precommit,
-			cs.n_precommit() as usize,
-			blinding_info.n_dummy_wires,
-			blinding_info.n_dummy_constraints,
-		);
-		let private_len = add_blinding_constraints(
-			&mut mul_constraints,
-			WitnessIndex::private,
-			cs.n_private() as usize,
-			blinding_info.n_dummy_wires,
-			blinding_info.n_dummy_constraints,
-		);
+		let precommit_len = 1 << precommit_layout.log_len();
+		let private_len = 1 << private_layout.log_len();
 
 		// Pad to next power of two with `one * one = one` constraints
 		let one_operand = Operand::from(cs.one_wire());
@@ -98,6 +101,8 @@ impl<F: Field> ConstraintSystemPadded<F> {
 			inner: cs,
 			precommit_len,
 			private_len,
+			precommit_layout,
+			private_layout,
 			blinding_info,
 			mul_constraints,
 			mask_dims,
@@ -132,7 +137,8 @@ impl<F: Field> ConstraintSystemPadded<F> {
 		self.inner.one_wire()
 	}
 
-	/// The precommit segment's length with blinding: the entries past it are zero padding.
+	/// The precommit segment's length with blinding: the whole segment, since the fill reaches its
+	/// top positions.
 	pub const fn precommit_len(&self) -> usize {
 		self.precommit_len
 	}
@@ -145,7 +151,8 @@ impl<F: Field> ConstraintSystemPadded<F> {
 		1 << self.log_precommit() as usize
 	}
 
-	/// The private segment's length with blinding: the entries past it are zero padding.
+	/// The private segment's length with blinding: the whole segment, since the fill reaches its
+	/// top positions.
 	pub const fn private_len(&self) -> usize {
 		self.private_len
 	}
@@ -160,6 +167,16 @@ impl<F: Field> ConstraintSystemPadded<F> {
 
 	pub const fn blinding_info(&self) -> &BlindingInfo {
 		&self.blinding_info
+	}
+
+	/// Where the precommit segment's wires and blinding sit.
+	pub const fn precommit_layout(&self) -> &SegmentLayout {
+		&self.precommit_layout
+	}
+
+	/// Where the private segment's wires and blinding sit.
+	pub const fn private_layout(&self) -> &SegmentLayout {
+		&self.private_layout
 	}
 
 	pub fn mul_constraints(&self) -> &[MulConstraint<WitnessIndex>] {
@@ -198,12 +215,13 @@ mod tests {
 
 	use super::*;
 
+	// Adapted from upstream (4428e75) to the blinded segment layout: the fill sits at `rev_n(j)` and the
+	// logical wires (circuit wires, then the dummy-constraint wires) at the other positions.
 	#[test]
 	fn every_committed_segment_reserves_one_wire_beyond_the_fri_queries() {
 		// Each FRI query opens one Merkle leaf, revealing one codeword symbol of the segment.
 		const N_TEST_QUERIES: usize = 32;
 
-		// Any circuit will do: blinding is padding appended after whatever real wires exist.
 		let mut builder = ConstraintBuilder::<B128>::new();
 		let x = builder.alloc_inout();
 		let y = builder.alloc_inout();
@@ -216,15 +234,14 @@ mod tests {
 		let info = BlindingInfo::for_fri_queries(N_TEST_QUERIES);
 		let padded = ConstraintSystemPadded::new(cs, info);
 
-		// Invariant: the dummy wires must outnumber the queries.
-		// Spending exactly one per query would leave the unopened leaves with no randomness of
-		// their own, and the leaves carry no salt.
+		// Invariant: the fill elements outnumber the queries, so the unopened leaves keep
+		// randomness of their own.
 		assert!(info.n_dummy_wires > N_TEST_QUERIES);
+		for layout in [padded.precommit_layout(), padded.private_layout()] {
+			assert_eq!(layout.fill_positions().len(), info.n_dummy_wires);
+		}
 
-		// Each segment is rounded up to a power of two, so its reserved size must still cover
-		// every real wire plus the whole blinding allowance, which is the same for both:
-		//
-		//     n_dummy_wires + 3 * n_dummy_constraints
+		// Each segment covers every real wire plus the whole blinding allowance.
 		let blinding = info.n_dummy_wires + 3 * info.n_dummy_constraints;
 		assert!(padded.precommit_size() >= n_precommit + blinding);
 		assert!(padded.private_size() >= n_private + blinding);
@@ -232,15 +249,11 @@ mod tests {
 
 	#[test]
 	fn every_committed_segment_masks_its_revealed_evaluations() {
-		// A revealed evaluation weights each wire by its coefficient in the wiring relation.
+		// A revealed evaluation weights each wire by its coefficient in the wiring relation, which
+		// only sums over wires in a multiplication constraint:
 		//
-		// That relation only ever sums over wires that appear in a multiplication constraint, so
-		// a wire in no constraint is weighted by zero and can mask nothing.
-		//
-		// This pins where each segment's blinding lands:
-		//
-		//     dummy wires        in no constraint -> mask the codeword symbols FRI opens
-		//     dummy constraints  in a constraint -> mask the evaluations sent in the clear
+		//     fill positions     in no constraint -> mask the codeword symbols FRI opens (Z2)
+		//     dummy constraints  in a constraint  -> mask the evaluations sent in the clear (Z5)
 		const N_TEST_QUERIES: usize = 8;
 
 		let mut builder = ConstraintBuilder::<B128>::new();
@@ -249,11 +262,9 @@ mod tests {
 		builder.assert_eq(x, y);
 		let (cs, _layout) = compile(builder);
 
-		let n_circuit = [cs.n_precommit() as usize, cs.n_private() as usize];
 		let info = BlindingInfo::for_fri_queries(N_TEST_QUERIES);
 		let padded = ConstraintSystemPadded::new(cs, info);
 
-		// Collect, per segment, the wire indices the constraints actually touch.
 		let mut in_support = [BTreeSet::new(), BTreeSet::new()];
 		for constraint in padded.mul_constraints() {
 			for operand in [&constraint.a, &constraint.b, &constraint.c] {
@@ -268,24 +279,23 @@ mod tests {
 			}
 		}
 
-		for (segment, n_circuit) in in_support.iter().zip(n_circuit) {
-			// The dummy wires sit immediately after the circuit's own wires, and none of them may
-			// appear in a constraint — that is what makes them useless against an evaluation.
-			for offset in 0..info.n_dummy_wires {
+		for (segment, layout) in in_support
+			.iter()
+			.zip([padded.precommit_layout(), padded.private_layout()])
+		{
+			for &position in layout.fill_positions() {
 				assert!(
-					!segment.contains(&(n_circuit + offset)),
-					"a dummy wire reached the wiring relation"
+					!segment.contains(&position),
+					"a fill position reached the wiring relation"
 				);
 			}
-
-			// The dummy constraints follow, and all three of their wires must appear, or the
-			// evaluations revealed for this segment have nothing masking them.
-			let dummy_constraint_base = n_circuit + info.n_dummy_wires;
-			for offset in 0..3 * info.n_dummy_constraints {
-				assert!(
-					segment.contains(&(dummy_constraint_base + offset)),
-					"a dummy constraint wire never reached the wiring relation"
-				);
+			for k in 0..info.n_dummy_constraints {
+				for wire in 0..3 {
+					assert!(
+						segment.contains(&(layout.dummy_position(k, wire) as usize)),
+						"a dummy constraint wire never reached the wiring relation"
+					);
+				}
 			}
 		}
 	}

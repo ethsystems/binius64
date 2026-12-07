@@ -108,6 +108,9 @@ pub struct OracleSchedule {
 	///
 	/// Anything past the last entry is in the round still open.
 	ends: Vec<usize>,
+
+	/// `(round, log_msg_len)`: closed rounds padded with zeros past their merged length.
+	pads: Vec<(usize, usize)>,
 }
 
 impl OracleSchedule {
@@ -116,6 +119,7 @@ impl OracleSchedule {
 		Self {
 			specs: Vec::new(),
 			ends: Vec::new(),
+			pads: Vec::new(),
 		}
 	}
 
@@ -164,11 +168,49 @@ impl OracleSchedule {
 	/// A round is masked as a whole, so its oracle is zero-knowledge if any member is.
 	pub fn merged_specs(&self) -> Vec<OracleSpec> {
 		self.rounds()
-			.map(|round| OracleSpec {
+			.enumerate()
+			.map(|(index, round)| OracleSpec {
 				is_zk: round.iter().any(|spec| spec.is_zk),
-				..OracleSpec::new(merged_log_msg_len(round.iter().map(|spec| spec.log_msg_len)))
+				..OracleSpec::new(self.round_log_msg_len(index))
 			})
 			.collect()
+	}
+
+	/// Pads closed round `round` with zeros up to `2^log_msg_len` entries.
+	///
+	/// The round's oracles keep their placements at the bottom of the combined oracle, and every
+	/// entry above them is zero. The sizing rule of the opening pads round 0 (T0) to `2^D0` this way.
+	///
+	/// ## Preconditions
+	///
+	/// * `round < self.n_rounds()`
+	/// * `log_msg_len` is at least the round's merged length.
+	pub fn pad_round(&mut self, round: usize, log_msg_len: usize) {
+		assert!(round < self.n_rounds(), "precondition: only a closed round can be padded");
+		assert!(
+			log_msg_len >= self.round_log_msg_len(round),
+			"precondition: padding cannot shrink a round below its merged length"
+		);
+		self.pads.retain(|&(padded, _)| padded != round);
+		self.pads.push((round, log_msg_len));
+	}
+
+	/// The base-2 log length of round `round`'s combined oracle: the merged length of its oracles,
+	/// raised to the padding [`Self::pad_round`] set, if any.
+	///
+	/// ## Preconditions
+	///
+	/// * `round < self.n_rounds()`
+	pub fn round_log_msg_len(&self, round: usize) -> usize {
+		let specs = self
+			.rounds()
+			.nth(round)
+			.expect("precondition: round must be a closed round");
+		let merged = merged_log_msg_len(specs.iter().map(|spec| spec.log_msg_len));
+		self.pads
+			.iter()
+			.filter(|&&(padded, _)| padded == round)
+			.fold(merged, |len, &(_, pad)| len.max(pad))
 	}
 }
 
@@ -239,4 +281,29 @@ pub trait IOPVerifierChannel<F: Field>: IPVerifierChannel<F, Elem: 'static> {
 		transparent: TransparentEvalFn<Self::Elem>,
 		claim: Self::Elem,
 	) -> Result<(), Error>;
+
+	/// Queues an oracle linear relation whose target the prover states in the clear.
+	///
+	/// The prover sends the target `t` as a public claim; the channel checks
+	/// `claim == scale · t` and queues `<oracle_poly, transparent> = t` (the trace target
+	/// of DP24 Cons. 3.1 steps 7–9). The default reads `t` with
+	/// [`IPVerifierChannel::recv_public_claim`] and asserts natively; a channel that builds a
+	/// circuit allocates `t` as a public wire and constrains the product instead.
+	///
+	/// The prover's counterpart is `IOPProverChannel::prove_oracle_relation_scaled`.
+	///
+	/// # Preconditions
+	///
+	/// * As [`Self::verify_oracle_relation`].
+	fn verify_oracle_relation_scaled(
+		&mut self,
+		oracle: Self::Oracle,
+		transparent: TransparentEvalFn<Self::Elem>,
+		claim: Self::Elem,
+		scale: Self::Elem,
+	) -> Result<(), Error> {
+		let target = self.recv_public_claim()?;
+		self.assert_zero(claim - scale * target.clone())?;
+		self.verify_oracle_relation(oracle, transparent, target)
+	}
 }

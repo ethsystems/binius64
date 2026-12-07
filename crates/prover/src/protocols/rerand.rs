@@ -125,13 +125,12 @@ mod tests {
 	use std::{array, iter::repeat_with};
 
 	use binius_compute::GlobalAllocator;
-	use binius_field::{Field, Rijndael8b as B8, arch::OptimalPackedB128};
+	use binius_field::{Field, arch::OptimalPackedB128};
 	use binius_ip::channel::Error as ChannelError;
 	use binius_math::{
-		BinarySubspace, FieldBuffer,
+		FieldBuffer,
 		multilinear::{eq::eq_ind_partial_eval_scalars, evaluate::evaluate},
 		test_utils::random_scalars,
-		univariate::EvaluationDomain,
 	};
 	use binius_transcript::{ProverTranscript, VerifierTranscript};
 	use binius_verifier::{
@@ -198,10 +197,6 @@ mod tests {
 		}
 	}
 
-	fn andcheck_domain() -> BinarySubspace<B128> {
-		BinarySubspace::<B8>::with_dim(Word::LOG_BITS + 1).isomorphic()
-	}
-
 	/// Proves BitAnd over random columns of `2^log_and` rows, batched with `reductions`.
 	fn prove_random(
 		rng: &mut StdRng,
@@ -233,8 +228,7 @@ mod tests {
 	) -> Result<AndCheckOutput<B128>, VerifierError> {
 		let claims = reductions.iter().map(Reduction::claims).collect::<Vec<_>>();
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
-		let output =
-			verify_bitand_reduction(log_and, &andcheck_domain(), &claims, &mut transcript)?;
+		let output = verify_bitand_reduction(log_and, &claims, &mut transcript)?;
 		transcript.finalize().expect("no trailing proof data");
 		Ok(output)
 	}
@@ -262,10 +256,9 @@ mod tests {
 			assert_eq!(output, verified, "at log_and = {log_and}, log_zs = {log_zs:?}");
 
 			// Each operand eval is its folded column at its point's prefix of the unified point.
-			let lagrange = andcheck_domain()
-				.reduce_dim(Word::LOG_BITS)
-				.lagrange_evals(&output.z_challenge);
-			let folder = &BitAxisFolder::new(&lagrange);
+			let bit_weights = eq_ind_partial_eval_scalars(&output.r_i);
+			let folder = &BitAxisFolder::new(&bit_weights);
+
 			let rerand = output.rerand;
 			let expected = reductions
 				.iter()

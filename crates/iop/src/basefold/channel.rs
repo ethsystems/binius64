@@ -30,11 +30,11 @@ pub struct BaseFoldOracle {
 }
 
 /// A committed-oracle relation queued for the single batched opening.
-struct QueuedRelation<Elem> {
+pub(crate) struct QueuedRelation<Elem> {
 	/// Evaluates the transparent multilinear `t` at the point the opening reduces to.
-	transparent: TransparentEvalFn<Elem>,
+	pub(crate) transparent: TransparentEvalFn<Elem>,
 	/// The claimed inner product `s = <pi, t>`.
-	claim: Elem,
+	pub(crate) claim: Elem,
 }
 
 /// A verifier channel that uses ZK BaseFold for all oracle commitments and openings.
@@ -274,13 +274,13 @@ where
 /// sumcheck's own outer batching coefficient.
 ///
 /// Mirrors the prover-side batching in `binius_iop_prover::basefold::channel`.
-fn batch_relations_per_oracle<F, Channel>(
+pub(crate) fn batch_relations_per_oracle<F, Channel>(
 	channel: &mut Channel,
 	relations: Vec<Vec<QueuedRelation<Channel::Elem>>>,
 ) -> Vec<QueuedRelation<Channel::Elem>>
 where
 	F: BinaryField,
-	Channel: MerkleIPVerifierChannel<F, Elem: From<F> + 'static>,
+	Channel: IPVerifierChannel<F, Elem: 'static>,
 {
 	let lambda = channel.sample();
 

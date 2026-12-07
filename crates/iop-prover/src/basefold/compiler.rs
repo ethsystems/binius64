@@ -15,10 +15,9 @@ use binius_math::ntt::AdditiveNTT;
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
 use binius_utils::SerializeBytes;
 use digest::Output;
-use rand::{CryptoRng, SeedableRng, rngs::StdRng};
 
 use crate::{
-	basefold::channel::BaseFoldProverChannel,
+	basefold::channel::{BaseFoldProverChannel, MaskFn},
 	merkle_channel::{MerkleIPProverChannel, ProverMerkleTranscriptChannel},
 	merkle_tree::prover::BinaryMerkleTreeProver,
 };
@@ -122,21 +121,17 @@ where
 		&self.fri_params
 	}
 
-	/// Creates a ZK prover channel over the given Merkle channel and an RNG.
+	/// Creates a ZK prover channel over the given Merkle channel and the ZK oracles' masks.
 	///
 	/// The returned channel drives all prover interaction through `channel`, committing and opening
 	/// oracles with this compiler's NTT, oracle specs, and combined FRI parameters. The caller
 	/// constructs the Merkle channel, so it decides how commitments are produced.
-	///
-	/// The RNG seeds the channel's own generator, whose only output is the ZK masks.
-	/// A mask is what hides a committed witness at the positions the verifier opens.
-	/// Hiding is therefore only as strong as this RNG, so it must be a cryptographic one.
-	pub fn create_channel<Channel, A>(
-		&self,
+	pub fn create_channel<'a, Channel, A>(
+		&'a self,
 		channel: Channel,
-		rng: impl CryptoRng,
+		masks: &'a MaskFn<'a, F>,
 		alloc: A,
-	) -> BaseFoldProverChannel<'_, F, P, NTT, Channel, A>
+	) -> BaseFoldProverChannel<'a, F, P, NTT, Channel, A>
 	where
 		Channel: MerkleIPProverChannel<F>,
 		A: Allocator,
@@ -146,22 +141,16 @@ where
 			&self.ntt,
 			self.oracle_specs.clone(),
 			self.fri_params.clone(),
-			rng,
+			Some(masks),
 			alloc,
 		)
 	}
 
-	/// Creates a prover channel for a compiler whose oracles are all non-ZK.
-	///
-	/// A mask is drawn from the channel's RNG only when committing a ZK oracle.
-	/// With no ZK oracle the RNG is never read, so its seed cannot affect the proof.
-	/// The seed is therefore fixed, and no randomness needs to be supplied by the caller.
+	/// Creates a prover channel for a compiler whose oracles are all non-ZK, so no mask is needed.
 	///
 	/// # Panics
 	///
 	/// Panics if any configured oracle is ZK.
-	/// A ZK oracle would draw its mask from the fixed seed, which destroys the hiding property.
-	/// So this constructor refuses to build a channel that could mask deterministically.
 	pub fn create_channel_without_zk<Channel, A>(
 		&self,
 		channel: Channel,
@@ -171,14 +160,18 @@ where
 		Channel: MerkleIPProverChannel<F>,
 		A: Allocator,
 	{
-		// A ZK oracle masks with the RNG, so a fixed seed here would silently break hiding.
 		assert!(
 			self.oracle_specs().iter().all(|spec| !spec.is_zk),
 			"create_channel_without_zk requires every oracle to be non-ZK"
 		);
-
-		// No mask is ever drawn, so the seed is arbitrary; reuse the seeded-RNG constructor.
-		self.create_channel(channel, StdRng::seed_from_u64(0), alloc)
+		BaseFoldProverChannel::new(
+			channel,
+			&self.ntt,
+			self.oracle_specs.clone(),
+			self.fri_params.clone(),
+			None,
+			alloc,
+		)
 	}
 
 	/// Creates a ZK prover channel over a transcript, for the common case.
@@ -188,12 +181,12 @@ where
 	/// That channel is then passed to [`Self::create_channel`].
 	/// `alloc` backs both the channel's working buffers and the nodes of every Merkle tree it
 	/// commits, so one pool serves the whole opening.
-	pub fn create_channel_from_transcript<H, Challenger_, T, A>(
-		&self,
+	pub fn create_channel_from_transcript<'a, H, Challenger_, T, A>(
+		&'a self,
 		transcript: T,
-		rng: impl CryptoRng,
+		masks: &'a MaskFn<'a, F>,
 		alloc: A,
-	) -> TranscriptBaseFoldProverChannel<'_, F, P, NTT, T, Challenger_, H, A>
+	) -> TranscriptBaseFoldProverChannel<'a, F, P, NTT, T, Challenger_, H, A>
 	where
 		H: ParallelHashSuite,
 		Challenger_: Challenger,
@@ -206,7 +199,7 @@ where
 				transcript,
 				BinaryMerkleTreeProver::with_allocator(alloc),
 			),
-			rng,
+			masks,
 			alloc,
 		)
 	}

@@ -12,6 +12,7 @@ mod value_index;
 mod value_table;
 mod value_vec;
 mod values_data;
+pub mod zk_pi;
 
 pub use constraint::*;
 pub use layout::*;

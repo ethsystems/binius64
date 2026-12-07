@@ -209,12 +209,6 @@ fn bench_intmul_phases(c: &mut Criterion) {
 			(phase3.gpow_a_eval, w.a_prodcheck),
 			(phase3.gpow_c_lo_eval, w.c_lo_prodcheck),
 			(phase3.gpow_c_hi_eval, w.c_hi_prodcheck),
-			[
-				witness.a_exponents,
-				witness.c_lo_exponents,
-				witness.c_hi_exponents,
-			],
-			&witness.tables,
 		)
 	};
 
@@ -278,12 +272,6 @@ fn bench_intmul_phases(c: &mut Criterion) {
 					(phase3.gpow_a_eval, a_prodcheck),
 					(phase3.gpow_c_lo_eval, c_lo_prodcheck),
 					(phase3.gpow_c_hi_eval, c_hi_prodcheck),
-					[
-						witness.a_exponents,
-						witness.c_lo_exponents,
-						witness.c_hi_exponents,
-					],
-					&witness.tables,
 				)
 			},
 			BatchSize::SmallInput,
@@ -311,7 +299,6 @@ fn bench_intmul_phases(c: &mut Criterion) {
 					witness.a_exponents,
 					witness.c_lo_exponents,
 					witness.c_hi_exponents,
-					witness.tables[0].as_view(),
 				)
 			},
 			BatchSize::SmallInput,

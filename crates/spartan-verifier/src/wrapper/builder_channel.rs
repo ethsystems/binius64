@@ -29,6 +29,23 @@ use super::circuit_elem::CircuitElem;
 ///    constraints
 pub struct IronSpartanBuilderChannel<F: Field> {
 	builder: Rc<RefCell<ConstraintBuilder<F>>>,
+	/// What each inout wire carries, in allocation order.
+	inout_kinds: Vec<InoutKind>,
+}
+
+/// What an inout wire of the wrapper circuit carries (the order of `z_dyn`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InoutKind {
+	/// An element the prover sends encrypted under a precommit key (`recv_one`).
+	Ciphertext,
+	/// An element the prover sends in the clear: a public claim or an opening target.
+	Clear,
+	/// A sampled challenge.
+	Challenge,
+	/// A value the verifier observes from its own state (`observe_one`), not from the proof.
+	Observed,
+	/// A packed statement element: words `2p` and `2p + 1` of the statement.
+	Statement,
 }
 
 impl<F: Field> Default for IronSpartanBuilderChannel<F> {
@@ -42,12 +59,19 @@ impl<F: Field> IronSpartanBuilderChannel<F> {
 	pub fn new() -> Self {
 		Self {
 			builder: Rc::new(RefCell::new(ConstraintBuilder::new())),
+			inout_kinds: Vec::new(),
 		}
 	}
 
-	fn alloc_inout_elem(&self) -> CircuitElem<F, ConstraintBuilder<F>> {
+	fn alloc_inout_elem(&mut self, kind: InoutKind) -> CircuitElem<F, ConstraintBuilder<F>> {
+		self.inout_kinds.push(kind);
 		let wire = self.builder.borrow_mut().alloc_inout();
 		CircuitElem::wire(&self.builder, wire)
+	}
+
+	/// What each inout wire allocated so far carries, in allocation order.
+	pub fn inout_kinds(&self) -> &[InoutKind] {
+		&self.inout_kinds
 	}
 
 	fn alloc_precommit_elem(&self) -> CircuitElem<F, ConstraintBuilder<F>> {
@@ -73,7 +97,7 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 		// For each element that the inner prover sends, the wrapped prover allocates a one-time-pad
 		// encryption key in the precommit segment and encrypts the underlying value before sending.
 		// Here the verifier gets the encryption key from the precommit segment and decrypts.
-		let inout = self.alloc_inout_elem();
+		let inout = self.alloc_inout_elem(InoutKind::Ciphertext);
 		let key = self.alloc_precommit_elem();
 		Ok(inout - key)
 	}
@@ -82,15 +106,15 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 		// A claim is public, so the wrapped prover sends it unencrypted: one inout wire, no
 		// precommit key. What it leaves behind is a public-derivable wire, which is what the
 		// checks reading it need it to be.
-		Ok(self.alloc_inout_elem())
+		Ok(self.alloc_inout_elem(InoutKind::Clear))
 	}
 
 	fn sample(&mut self) -> Self::Elem {
-		self.alloc_inout_elem()
+		self.alloc_inout_elem(InoutKind::Challenge)
 	}
 
 	fn observe_one(&mut self, _val: F) -> Self::Elem {
-		self.alloc_inout_elem()
+		self.alloc_inout_elem(InoutKind::Observed)
 	}
 
 	fn assert_zero(&mut self, val: Self::Elem) -> Result<(), binius_ip::channel::Error> {
@@ -104,9 +128,7 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 					Err(binius_ip::channel::Error::InvalidAssert)
 				}
 			}
-			// Record the assertion as a constraint over the wire (whether public-derivable or
-			// private). The outer verifier enforces it; with derived wires there is no need to
-			// special-case public values out of the constraint system.
+			// Record the assertion as a constraint over the wire. The outer verifier enforces it.
 			CircuitElem::Wire { builder, wire } => {
 				assert!(Weak::ptr_eq(&Rc::downgrade(&self.builder), &builder));
 				self.builder.borrow_mut().assert_zero(wire);
@@ -143,8 +165,22 @@ impl<F: BinaryField> WordIPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 		// statement it was built against into the circuit. They enter as inout wires instead, which
 		// `ZKWrappedVerifierChannel` and `ReplayChannel` fill with the concrete packing.
 		(0..n_packed_elems::<F>(words.len()))
-			.map(|_| self.alloc_inout_elem())
+			.map(|_| self.alloc_inout_elem(InoutKind::Statement))
 			.collect()
+	}
+
+	fn eval_public_words(
+		&mut self,
+		constants: &[Word],
+		inout: &[Word],
+		r_j: &[Self::Elem],
+		r_y: &[Self::Elem],
+	) -> Self::Elem {
+		// The statement enters as packed inout wires, since this circuit serves every statement.
+		let packed = (0..n_packed_elems::<F>(inout.len()))
+			.map(|_| self.alloc_inout_elem(InoutKind::Statement))
+			.collect::<Vec<_>>();
+		super::eval_public_words(constants, &packed, inout.len(), r_j, r_y)
 	}
 }
 
@@ -173,8 +209,21 @@ impl<F: Field> IOPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 		// For each oracle opening, the prover sends the decrypted evaluation. The outer verifier
 		// checks in the circuit equality of this value with the expected expression over encrypted
 		// values.
-		let decrypted_claim = self.alloc_inout_elem();
+		let decrypted_claim = self.alloc_inout_elem(InoutKind::Clear);
 		self.assert_zero(claim - decrypted_claim)?;
+		Ok(())
+	}
+
+	fn verify_oracle_relation_scaled(
+		&mut self,
+		_oracle: Self::Oracle,
+		_transparent: TransparentEvalFn<Self::Elem>,
+		claim: Self::Elem,
+		scale: Self::Elem,
+	) -> Result<(), binius_iop::channel::Error> {
+		// The target arrives in the clear as one inout wire; the circuit checks claim = scale·t.
+		let target = self.alloc_inout_elem(InoutKind::Clear);
+		self.assert_zero(claim - scale * target)?;
 		Ok(())
 	}
 }

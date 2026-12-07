@@ -6,10 +6,7 @@ use std::{iter, marker::PhantomData};
 use binius_compute::Allocator;
 use binius_core::word::Word;
 use binius_field::{BinaryField, Divisible, PackedField};
-use binius_iop_prover::{
-	channel::IOPProverChannel,
-	logup_star::{self, Looker},
-};
+use binius_iop_prover::channel::IOPProverChannel;
 use binius_ip::prodcheck::MultilinearEvalClaim;
 use binius_ip_prover::{
 	channel::IPProverChannel,
@@ -27,13 +24,13 @@ use binius_math::{
 	inner_product::inner_product_buffers,
 	multilinear::{
 		eq::{eq_ind_partial_eval, eq_ind_partial_eval_scalars},
-		evaluate::{evaluate, evaluate_inplace},
+		evaluate::{evaluate, evaluate_inplace, evaluate_inplace_scalars},
 	},
 };
 use binius_utils::{checked_arithmetics::log2_ceil_usize, rayon::prelude::*};
 use binius_verifier::protocols::intmul::common::{
-	IntMulOutput, LIMB_BITS, LOG_N_LIMBS, N_LIMB_COLUMNS, N_LIMBS, Phase1Output, Phase2Output,
-	Phase3Output, Phase4Output, frobenius_twist, limb_column_twists, twist_limb_claim,
+	IntMulOutput, LOG_N_LIMBS, Phase1Output, Phase2Output, Phase3Output, Phase4Output,
+	fixed_base_powers, frobenius_twist,
 };
 use either::Either;
 use itertools::izip;
@@ -43,7 +40,7 @@ use super::{
 	error::Error,
 	selector_mle::{Claim, SelectorMlecheckProver},
 	switchover::BinarySwitchover,
-	witness::{Witness, limb_index},
+	witness::Witness,
 };
 use crate::fold_word::{BitAxisFolder, WordAxisFolder};
 
@@ -128,17 +125,16 @@ where
 	///      - Selector mlecheck to reduce claims on $b * (G^{a_i} - 1) + 1$ to claims on $G^{a_i}$
 	///        and $b$, then recombine the $2^k$ per-bit `b` claims into one via a sampled $r_I^b$
 	///      - First layer of GPA reduction for the `c_lo || c_hi` combined `c` tree
-	///    - Phase 4: Batched product check over the three depth-`LOG_N_LIMBS` constant-base trees
-	///      (`a`, `c_lo`, `c_hi`), reducing the roots to per-limb evaluation claims
-	///    - Phase 5: The per-limb claims are Frobenius-twisted onto the shared power table `i ↦
-	///      G^i` and read from it via a committed logup* lookup; a final batched sumcheck brings
-	///      the reduced index claim, a single-claim rerandomization (MLE-eval) of the recombined
-	///      `b` exponent claim from phase 3, and the overflow parity zerocheck to one shared point
+	///    - Phase 4S (Tail-S): Batched product check over the three depth-6 fixed-base trees (`a`,
+	///      `c_lo`, `c_hi`), whose leaves are the bits' powers `h^(2^i)` or 1, reducing the roots
+	///      to one claim on the stacked leaves
+	///    - Phase 5S: a final batched sumcheck brings the leaf claim's bit part, a single-claim
+	///      rerandomization (MLE-eval) of the recombined `b` exponent claim from phase 3, and the
+	///      overflow parity zerocheck to one shared point
 	///
 	/// The output of this protocol is a set of evaluation claims on the `b` selectors representing
 	/// all of `a`, `b`, `c_lo` and `c_hi` as column-major bit matrices, at a common evaluation
-	/// point. The logup* pushforward commitment carries its two relations into the channel inside
-	/// phase 5.
+	/// point. No oracle is committed.
 	pub fn prove(&mut self, witness: Witness<'_, 'alloc, A, P>) -> IntMulOutput<F> {
 		let Witness {
 			a_exponents,
@@ -154,7 +150,7 @@ where
 			c_hi_exponents,
 			c_hi_prodcheck,
 			c_hi_root,
-			tables,
+			tables: _,
 		} = witness;
 
 		// `b_root` (the variable-base `b`-exponent tree root) equals the full product `c` root, so
@@ -200,17 +196,15 @@ where
 			exp_eval,
 		);
 
-		// Phase 4
+		// Phase 4S
 		let phase_4_output = self.phase4(
 			&phase3_eval_point,
 			(gpow_a_eval, a_prodcheck),
 			(gpow_c_lo_eval, c_lo_prodcheck),
 			(gpow_c_hi_eval, c_hi_prodcheck),
-			[a_exponents, c_lo_exponents, c_hi_exponents],
-			&tables,
 		);
 
-		// Phase 5
+		// Phase 5S
 		self.phase5(
 			&phase_4_output,
 			b_exponents,
@@ -220,7 +214,6 @@ where
 			a_exponents,
 			c_lo_exponents,
 			c_hi_exponents,
-			tables[0].as_view(),
 		)
 	}
 
@@ -233,117 +226,41 @@ where
 		b_eval_point: &[F],
 		r_ib: &[F],
 		b_recomb: F,
-		// The exponents supply the lookup indices, the overflow zerocheck bits (`a_0`, `c_lo_0`),
-		// and the raw per-bit output evaluations.
+		// The exponents supply the fixed-base leaves' bits, the overflow zerocheck bits (`a_0`,
+		// `c_lo_0`), and the raw per-bit output evaluations.
 		a_exponents: &[Word],
 		c_lo_exponents: &[Word],
 		c_hi_exponents: &[Word],
-		table: FieldSlice<'_, P>,
 	) -> IntMulOutput<F> {
 		let alloc = self.alloc;
 		let n_vars = b_eval_point.len();
 		assert_eq!(phase_4_output.eval_point.len(), n_vars);
 
-		// Twist each per-limb claim onto the shared table: column (t, l) is the Frobenius power
-		// φ^{twist} of the looked-up column U_{t,l}(x) = T[e_{t,l}(x)], so its claim becomes a
-		// claim on U_{t,l} at the twisted point.
-		let twists = limb_column_twists();
+		// The stacked leaf claim less its constant part is `c* = Σ_x eq(r_3, x)·Z(x)`, with
+		// `Z(x) = Σ_{t<3, i} w_{t,i}·z_{t,i}(x)` and `w_{t,i} = eq(s', t)·eq(ρ, i)·(h_t^(2^i) −
+		// 1)`.
+		let selector_weights = eq_ind_partial_eval_scalars(&phase_4_output.selector);
+		let bit_weights = eq_ind_partial_eval_scalars(&phase_4_output.rho);
+		let c_star = phase_4_output.leaf_eval - selector_weights[..3].iter().copied().sum::<F>();
+		let fold_guard = tracing::debug_span!("Fold fixed-base leaf bits").entered();
 		let exponents = [a_exponents, c_lo_exponents, c_hi_exponents];
-		let limb_evals = [
-			&phase_4_output.a_limb_evals,
-			&phase_4_output.c_lo_limb_evals,
-			&phase_4_output.c_hi_limb_evals,
-		];
-
-		let columns_guard = tracing::debug_span!("Gather lookup index columns").entered();
-		// The columns are independent, so they gather in parallel.
-		let index_columns = (0..N_LIMB_COLUMNS)
-			.into_par_iter()
-			.map(|j| {
-				let (tree, limb) = (j / N_LIMBS, j % N_LIMBS);
-				// The columns' padding rows are `Word::ZERO`, whose every limb index is 0 — the
-				// shared table's row 0. So a padding row looks up `base^0 = 1`, as it does in the
-				// product-check trees.
-				let n_padding = (1 << n_vars) - exponents[tree].len();
-				exponents[tree]
-					.iter()
-					.map(|&word| limb_index(word, limb))
-					.chain(iter::repeat_n(0, n_padding))
-					.collect::<Vec<_>>()
-			})
-			.collect::<Vec<_>>();
-		let twisted_claims = (0..N_LIMB_COLUMNS)
-			.map(|j| {
-				let (tree, limb) = (j / N_LIMBS, j % N_LIMBS);
-				twist_limb_claim(twists[j], &phase_4_output.eval_point, limb_evals[tree][limb])
-			})
-			.collect::<Vec<_>>();
-		drop(columns_guard);
-
-		// Read the N_LIMB_COLUMNS looked-up columns from the shared table via the committed multi-
-		// looker logup* reduction. The pushforward oracle is committed inside; its opening
-		// relations are returned to the caller. The reduction returns one index claim per column,
-		// all at the shared content point.
-		let lookers = izip!(&index_columns, &twisted_claims)
-			.map(|(index, (twisted_point, twisted_eval))| Looker {
-				index,
-				eval_point: twisted_point,
-				eval_claim: *twisted_eval,
-			})
-			.collect::<Vec<_>>();
-		let log_cols = log2_ceil_usize(N_LIMB_COLUMNS);
-		// The power table is succinct, so the transparent reduction runs: the pushforward is opened
-		// against the table itself instead of a sumcheck reducing the two to a shared point. Every
-		// limb column reads that one shared table.
-		let logup_proof = logup_star::prove_transparent(
-			[logup_star::TableLookup { table, lookers }],
-			self.channel,
-			self.alloc,
-		);
-		let [column_index_evals] = logup_proof.index_eval_claims.as_slice() else {
-			unreachable!("the reduction runs over the one power table")
-		};
-
-		// The index entries are the GF(2)-linear embeddings iota(e) = Σ_u basis(u) · bit_u(e),
-		// materialized by a table of all 2^LIMB_BITS embeddings.
-		let embed_guard = tracing::debug_span!("Build embedding table").entered();
-		let mut iota_table = Vec::with_capacity(1usize << LIMB_BITS);
-		iota_table.push(F::ZERO);
-		for row in 1..1usize << LIMB_BITS {
-			let low_bit_basis = F::basis(row.trailing_zeros() as usize);
-			iota_table.push(iota_table[row & (row - 1)] + low_bit_basis);
+		let mut fixed_base_column = FieldBuffer::<P, _>::zeros_in(alloc, n_vars);
+		for (tree, words) in exponents.into_iter().enumerate() {
+			let weights = iter::zip(fixed_base_powers::<F>(tree), &bit_weights)
+				.map(|(power, &weight)| selector_weights[tree] * weight * (power - F::ONE))
+				.collect::<Vec<_>>();
+			assert!(words.len() <= 1 << n_vars);
+			let folded = BitAxisFolder::new(&weights).fold::<P, _>(alloc, words);
+			for (acc, &term) in iter::zip(fixed_base_column.as_mut(), folded.as_ref()) {
+				*acc += term;
+			}
 		}
-		drop(embed_guard);
-
-		let index_content_point = logup_proof.index_eval_point.as_slice();
-
-		// Collapse the per-column claims into a single claim on the eq(ρ)-folded column V by
-		// sampling ρ, so the final unification runs over the content variables only.
-		let rho = self.channel.sample_many(log_cols);
-		let mut padded_column_evals = column_index_evals.clone();
-		padded_column_evals.resize(1 << log_cols, F::ZERO);
-		let folded_index_claim =
-			evaluate(&FieldBuffer::<P>::from_values(&padded_column_evals), &rho);
-		let rho_tensor = eq_ind_partial_eval_scalars(&rho);
-		let fold_guard = tracing::debug_span!("Fold index columns by rho").entered();
-		// Each row folds through the embedding table directly, in parallel:
-		//     V[i] = sum_j rho_tensor[j] * iota(index_j[i])
-		// so no embedded column is ever materialized.
-		let folded_column_scalars = (0..1usize << n_vars)
-			.into_par_iter()
-			.map(|i| {
-				izip!(&index_columns, &rho_tensor)
-					.map(|(column, &weight)| iota_table[column[i]] * weight)
-					.sum::<F>()
-			})
-			.collect::<Vec<_>>();
-		let folded_column = FieldBuffer::<P, _>::from_values_in(alloc, &folded_column_scalars);
 		drop(fold_guard);
-		let index_prover = MleToSumCheckDecorator::new(multilinear_eval_prover(
+		let fixed_base_prover = MleToSumCheckDecorator::new(multilinear_eval_prover(
 			alloc,
-			folded_column,
-			index_content_point,
-			folded_index_claim,
+			fixed_base_column,
+			&phase_4_output.eval_point,
+			c_star,
 		));
 
 		// The overflow parity zerocheck `a_0 · b_0 − c_lo_0` runs over the low bit columns, which
@@ -376,7 +293,7 @@ where
 			multilinear_evals: _,
 		} = batch_prove(
 			vec![
-				Either::Left(index_prover),
+				Either::Left(fixed_base_prover),
 				Either::Right(Either::Left(overflow_prover)),
 				Either::Right(Either::Right(b_sumcheck_prover)),
 			],
@@ -390,8 +307,8 @@ where
 		let r_out = challenges.as_slice();
 
 		// Send the raw per-bit output evals at `r_out`, computed directly from the exponents. The
-		// verifier binds the stacked-index claim via the GF(2)-linearity of the embedding, the `b`
-		// evals via sum_i eq(r_I^b, i) * b(i, r_out) = B(r_out), and the parity bits directly.
+		// verifier binds the leaf claim through the weights `w_{t,i}`, the `b` evals via
+		// sum_i eq(r_I^b, i) * b(i, r_out) = B(r_out), and the parity bits directly.
 		let output_guard = tracing::debug_span!("Compute output bit evals").entered();
 		// All four columns fold against the same point, so the lookup tables and the per-chunk
 		// weights are built once and shared.
@@ -557,33 +474,30 @@ where
 	}
 
 	#[doc(hidden)] // exposed for benchmarking (`benches/intmul.rs`), not a stable API
-	#[allow(clippy::too_many_arguments)]
 	pub fn phase4(
 		&mut self,
 		eval_point: &[F],
 		(a_root_eval, a_prover): (F, ProdcheckProver<'alloc, A, P>),
 		(gpow_c_lo_eval, c_lo_prover): (F, ProdcheckProver<'alloc, A, P>),
 		(gpow_c_hi_eval, c_hi_prover): (F, ProdcheckProver<'alloc, A, P>),
-		exponents: [&[Word]; 3],
-		tables: &[FieldVec<P, A>],
 	) -> Phase4Output<F> {
 		let n_vars = eval_point.len();
 
-		// Each prover is over the full (widest) leaf layer of `N_LIMBS` limb columns.
+		// Each prover is over the full fixed-base bit-leaf layer.
 		assert_eq!(a_prover.n_layers(), LOG_N_LIMBS);
 		assert_eq!(c_lo_prover.n_layers(), LOG_N_LIMBS);
 		assert_eq!(c_hi_prover.n_layers(), LOG_N_LIMBS);
 
 		// Sample the selector challenges that batch the 3 trees (padded to 4).
-		let selector = self.channel.sample_many(log2_ceil_usize(3));
+		let selector_len = log2_ceil_usize(3);
+		let selector = self.channel.sample_many(selector_len);
 
 		// Run the batched prodcheck over all LOG_N_LIMBS layers: content point is the Phase-3
-		// evaluation point at which the three roots are claimed. The output pairs each tree with
-		// its reduced leaf evaluation at the shared reduced point.
-		let prodcheck_guard = tracing::debug_span!("Batched constant-base prodcheck").entered();
+		// evaluation point at which the three roots are claimed.
+		let prodcheck_guard = tracing::debug_span!("Batched fixed-base prodcheck").entered();
 		let prodcheck::BatchProveOutput {
 			eval_point: reduced_point,
-			evals: _tree_evals,
+			evals: tree_evals,
 		} = prodcheck::batch_prove(
 			vec![a_prover, c_lo_prover, c_hi_prover],
 			vec![a_root_eval, gpow_c_lo_eval, gpow_c_hi_eval],
@@ -593,48 +507,18 @@ where
 		);
 		drop(prodcheck_guard);
 
-		// The reduced point is [selector (2), r_content (n_vars), r_limb (LOG_N_LIMBS)]:
-		// `r_content` is the shared point at which the limb columns are claimed; `r_limb`
-		// collapses the limb dimension.
-		let selector_len = log2_ceil_usize(3);
-		let (r_content, _r_limb) = reduced_point[selector_len..].split_at(n_vars);
-
-		// Send the per-limb evaluations at `r_content`, computed by re-gathering each limb column
-		// from its twisted power table. The verifier recombines each tree's two leaf halves via
-		// eq(r_limb) to bind them to the final-layer sumchecks.
-		let regather_guard = tracing::debug_span!("Regather per-limb evals").entered();
-		let twists = limb_column_twists();
-		let x_tensor = eq_ind_partial_eval(r_content);
-		let limb_evals = |tree: usize| {
-			(0..N_LIMBS)
-				.map(|limb| {
-					let table = &tables[twists[tree * N_LIMBS + limb] / LIMB_BITS];
-					// As in `limb_leaves`, the columns' padding rows are `Word::ZERO`, which
-					// indexes row 0 of the table — `base^0 = 1`.
-					let n_padding = (1 << n_vars) - exponents[tree].len();
-					let column_scalars = exponents[tree]
-						.iter()
-						.map(|&word| table.get(limb_index(word, limb)))
-						.chain(iter::repeat_n(table.get(0), n_padding))
-						.collect::<Vec<_>>();
-					let column = FieldBuffer::<P>::from_values(&column_scalars);
-					inner_product_buffers(&column, &x_tensor)
-				})
-				.collect::<Vec<_>>()
-		};
-		let a_limb_evals = limb_evals(0);
-		let c_lo_limb_evals = limb_evals(1);
-		let c_hi_limb_evals = limb_evals(2);
-		drop(regather_guard);
-		self.channel.send_many(&a_limb_evals);
-		self.channel.send_many(&c_lo_limb_evals);
-		self.channel.send_many(&c_hi_limb_evals);
+		// The reduced point is [s' (2), r_3 (n_vars), ρ (LOG_N_LIMBS)].
+		let (selector_point, rest) = reduced_point.split_at(selector_len);
+		let (r_content, rho) = rest.split_at(n_vars);
+		let mut padded_tree_evals = tree_evals;
+		padded_tree_evals.resize(1 << selector_len, F::ZERO);
+		let leaf_eval = evaluate_inplace_scalars(padded_tree_evals, selector_point);
 
 		Phase4Output {
+			selector: selector_point.to_vec(),
 			eval_point: r_content.to_vec(),
-			a_limb_evals,
-			c_lo_limb_evals,
-			c_hi_limb_evals,
+			rho: rho.to_vec(),
+			leaf_eval,
 		}
 	}
 }

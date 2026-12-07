@@ -11,10 +11,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 use binius_verifier::{
 	config::StdChallenger,
-	protocols::intmul::{
-		common::{IntMulOutput, LIMB_BITS},
-		verify,
-	},
+	protocols::intmul::{common::IntMulOutput, verify},
 };
 use itertools::izip;
 use rand::prelude::*;
@@ -74,8 +71,8 @@ fn prove_and_verify() {
 	let alloc = GlobalAllocator;
 	let witness = Witness::<_, P>::new(&alloc, &a, &b, &c_lo, &c_hi).unwrap();
 
-	// The one oracle in the protocol is the logup* pushforward, over the table variables.
-	let oracle_specs = [OracleSpec::new(LIMB_BITS)];
+	// Tail-S commits no oracle.
+	let oracle_specs: [OracleSpec; 0] = [];
 
 	// Run prover
 	let mut prover_transcript = ProverTranscript::<StdChallenger>::default();
@@ -153,7 +150,7 @@ fn unpadded_columns_prove_identically_to_padded_ones() {
 
 		// One proof per shape, each on a fresh transcript over the same challenger seed.
 		let run = |columns: [&[Word]; 4]| {
-			let oracle_specs = [OracleSpec::new(LIMB_BITS)];
+			let oracle_specs: [OracleSpec; 0] = [];
 			let mut transcript = ProverTranscript::<StdChallenger>::default();
 			let mut channel =
 				NaiveProverChannel::<F, _>::new(&mut transcript, oracle_specs.to_vec());
@@ -168,7 +165,7 @@ fn unpadded_columns_prove_identically_to_padded_ones() {
 		assert_eq!(unpadded_output, padded_output, "claims differ at n = {n}");
 		assert_eq!(unpadded_proof, padded_proof, "transcript differs at n = {n}");
 
-		let oracle_specs = [OracleSpec::new(LIMB_BITS)];
+		let oracle_specs: [OracleSpec; 0] = [];
 		let mut verifier_transcript =
 			VerifierTranscript::new(StdChallenger::default(), unpadded_proof);
 		let mut verifier_channel =

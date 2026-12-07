@@ -1,20 +1,31 @@
 // Copyright 2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
-use std::{marker::PhantomData, mem::MaybeUninit};
+use std::{borrow::Cow, marker::PhantomData, mem::MaybeUninit};
 
 use binius_compute::{Allocator, BufferPool, VecLike};
 use binius_core::{
-	constraint_system::{ConstraintSystem, InoutSegment, Operand, ValueVec},
+	constraint_system::{
+		ConstraintSystem, InoutSegment, Operand, ValueVec,
+		zk_pi::{PiFill, PiLayout},
+	},
 	word::Word,
 };
-use binius_field::{PackedField, Rijndael8b as B8};
+use binius_field::PackedField;
 use binius_hash_prover::ParallelHashSuite;
-use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
+use binius_iop_prover::{
+	basefold::compiler::BaseFoldProverCompiler,
+	channel::IOPProverChannel,
+	prover_rand::{ProverRand, label},
+};
 use binius_ip::sumcheck::SumcheckOutput;
-use binius_ip_prover::channel::WordIPProverChannel;
+use binius_ip_prover::{
+	channel::WordIPProverChannel,
+	sumcheck::{ProveSingleOutput, bivariate_product_prover, prove_single},
+};
 use binius_math::{
-	BinarySubspace, FieldBuffer, FieldVec,
+	FieldBuffer, FieldVec,
+	multilinear::{eq::eq_ind_partial_eval_in, evaluate::evaluate},
 	ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
 };
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
@@ -26,6 +37,7 @@ use binius_verifier::{
 	IOPVerifier, Verifier,
 	config::{B128, LOG_WORDS_PER_ELEM},
 	protocols::bitand::AndCheckOutput,
+	trace_point,
 };
 use digest::Output;
 
@@ -42,6 +54,9 @@ use crate::{
 /// Type alias for the prover NTT parameterized by field.
 type ProverNTT<F> = NeighborsLastMultiThread<GaoMateerPreExpanded<F>>;
 
+/// The hidden words the shift reduction reads, and the committed trace π.
+pub type HiddenTrace<'w, P, A> = (Cow<'w, [Word]>, FieldVec<P, A>);
+
 /// IOP prover for a particular constraint system.
 ///
 /// This struct encapsulates the constraint system and pre-computed keys,
@@ -51,6 +66,7 @@ type ProverNTT<F> = NeighborsLastMultiThread<GaoMateerPreExpanded<F>>;
 pub struct IOPProver {
 	constraint_system: ConstraintSystem,
 	log_witness_elems: usize,
+	pi_layout: Option<PiLayout>,
 	key_collection: KeyCollection,
 }
 
@@ -58,10 +74,12 @@ impl IOPProver {
 	/// Constructs an IOP prover from an IOP verifier and pre-computed keys.
 	pub fn new(iop_verifier: IOPVerifier, key_collection: KeyCollection) -> Self {
 		let log_witness_elems = iop_verifier.log_witness_elems();
+		let pi_layout = iop_verifier.pi_layout();
 		let constraint_system = iop_verifier.into_constraint_system();
 		Self {
 			constraint_system,
 			log_witness_elems,
+			pi_layout,
 			key_collection,
 		}
 	}
@@ -78,13 +96,76 @@ impl IOPProver {
 		&self.key_collection
 	}
 
+	/// The hidden words the shift reduction reads, and the committed trace π: those words packed
+	/// two per element, with π's fill `F_π` and the trace-target key `k*` (label 0x02) at their
+	/// reserved elements when `hiding` is set. In Layout-H the fill and `k*` are
+	/// written into the reserved word slots, so the returned words carry them too. [`Self::prove`]
+	/// commits exactly this π and reduces exactly these words.
+	///
+	/// # Errors
+	///
+	/// Returns an error when the hidden words do not fit in π.
+	///
+	/// # Panics
+	///
+	/// Panics if `hiding`'s layout is not this prover's.
+	pub fn trace_oracle<'w, P: PackedField<Scalar = B128>, A: Allocator>(
+		&self,
+		witness: &'w ValueVec,
+		hiding: Option<(&PiFill, &ProverRand)>,
+		alloc: &A,
+	) -> Result<HiddenTrace<'w, P, A>, Error> {
+		assert_eq!(
+			hiding.map(|(fill, _)| fill.layout()),
+			self.pi_layout,
+			"a hiding layout takes π's fill, and only it does"
+		);
+		let mut hidden_words = Cow::Borrowed(witness.non_public());
+		let Some((fill, rand)) = hiding else {
+			let packed = pack_witness::<P, _>(alloc, self.log_witness_elems, &hidden_words)?;
+			return Ok((hidden_words, packed));
+		};
+		// F_π at the fill elements, then the trace-target key k* at u* (label 0x02).
+		let fill_values = fill
+			.fill_elements()
+			.into_iter()
+			.chain([fill.key_element()])
+			.enumerate()
+			.map(|(j, element)| (element, rand.element::<B128>(label::PI_FILL, j as u64)))
+			.collect::<Vec<_>>();
+		let packed = match fill.layout() {
+			PiLayout::H => {
+				// The fill elements' word slots are hidden words the constraints never name, so
+				// the shift reduction reads the fill as part of the hidden segment.
+				let words = hidden_words.to_mut();
+				for &(element, value) in &fill_values {
+					let value = u128::from(value);
+					words[2 * element] = Word(value as u64);
+					words[2 * element + 1] = Word((value >> 64) as u64);
+				}
+				pack_witness::<P, _>(alloc, self.log_witness_elems, &hidden_words)?
+			}
+			PiLayout::I => pack_witness_parity::<P, _>(
+				alloc,
+				self.log_witness_elems,
+				&hidden_words,
+				&fill_values,
+			)?,
+		};
+		Ok((hidden_words, packed))
+	}
+
 	/// Proves using an IOP channel interface.
 	///
 	/// This is the core proving logic, independent of the specific IOP compilation strategy.
 	/// For most users, [`Prover::prove`] is the simpler interface.
+	///
+	/// `hiding` is π's fill with the proof's randomness, for a verifier with a hiding layout;
+	/// `None` for a transparent proof.
 	pub fn prove<A, P, Channel>(
 		&self,
 		witness: &ValueVec,
+		hiding: Option<(&PiFill, &ProverRand)>,
 		channel: &mut Channel,
 		alloc: &A,
 	) -> Result<(), Error>
@@ -100,8 +181,7 @@ impl IOPProver {
 		// Only the non-public words are committed as the trace oracle; the public segment is a
 		// verifier-known polynomial.
 		let setup_guard = tracing::debug_span!("Prepare witness").entered();
-		let witness_packed =
-			pack_witness::<P, _>(alloc, self.log_witness_elems, witness.non_public())?;
+		let (hidden_words, witness_packed) = self.trace_oracle::<P, _>(witness, hiding, alloc)?;
 		drop(setup_guard);
 
 		// Observe the inout words, which includes them in Fiat-Shamir. The constants are fixed by
@@ -170,7 +250,8 @@ impl IOPProver {
 
 		// [phase] BitAnd Reduction - AND constraint reduction
 		//
-		// Its sumcheck carries the multiplications' per-bit operand claims, IntMul first.
+		// Its constraint-index rounds carry the multiplications' per-bit operand claims, IntMul
+		// first.
 		let operands = [
 			intmul.as_ref().map(|(columns, output)| OperandWitness {
 				words: columns.iter().map(|column| &**column).collect(),
@@ -187,10 +268,7 @@ impl IOPProver {
 		let bitand_guard =
 			tracing::info_span!("[phase] BitAnd check", n_constraints = cs.and_constraints.len())
 				.entered();
-		let AndCheckOutput {
-			z_challenge,
-			rerand,
-		} = {
+		let AndCheckOutput { r_i, rerand } = {
 			// Only the `A` and `B` columns are built; the reduction derives `C = A & B`.
 			let bitand_columns = tracing::debug_span!("Assemble columns")
 				.in_scope(|| build_operation_columns(&cs.and_constraints, witness, alloc));
@@ -203,11 +281,7 @@ impl IOPProver {
 		// Every operation is claimed at one constraint point: the BitAnd sumcheck's point, extended
 		// when the ZERO set is wider. The extension is drawn here, where the verifier draws it. See
 		// `IOPVerifier::verify` for why the Zero reduction carries no message.
-		let claims = OperandClaims::from_rerand(cs, 0, z_challenge, &rerand, || channel.sample());
-
-		// The shift reduction folds the bit axis over the 64-point domain, as the verifier's
-		// `shift::check_eval` does.
-		let subspace = BinarySubspace::<B8>::with_dim(Word::LOG_BITS).isomorphic();
+		let claims = OperandClaims::from_rerand(cs, 0, r_i, &rerand, || channel.sample());
 
 		// [phase] Shift Reduction - shift operations
 		let shift_guard = tracing::info_span!(
@@ -225,9 +299,8 @@ impl IOPProver {
 		} = shift::prove::<_, P, _, _>(
 			&self.key_collection,
 			witness.public(),
-			witness.non_public(),
+			&hidden_words,
 			claims,
-			&subspace,
 			&mut *channel,
 			alloc,
 		);
@@ -239,12 +312,8 @@ impl IOPProver {
 		let witness_point = &eval_point[..eval_point.len() - 1];
 		let (r_j, r_y) = witness_point.split_at(Word::LOG_BITS);
 
-		// Prove the public segment's evaluation claim, which the verifier's public-input check
-		// consumes.
-		ring_switch::prove_public_eval::<_, P, _>(alloc, witness.public(), r_j, r_y, &mut *channel);
-
-		// The wiring evaluation the verifier closes the shift check with, sent where it reads it:
-		// after the public segment's claim.
+		// The public segment needs no message: the verifier evaluates it from the statement.
+		// The wiring evaluation the verifier closes the shift check with is sent where it reads it.
 		channel.send_public_claim(wiring_eval);
 
 		// [phase] Ring-Switching + PCS Opening
@@ -257,14 +326,28 @@ impl IOPProver {
 
 		// Ring-switching reduction of the witness claim, at the point above less its segment
 		// selector — the verifier consumes that when reconstructing the full witness evaluation.
+		// Layout-I opens π with the parity coordinate 1.
+		let eval_point = trace_point(self.pi_layout, r_j, r_y);
 		let ring_switch::RingSwitchOutput {
 			rs_eq_ind,
 			sumcheck_claim,
-		} = ring_switch::prove(alloc, witness_packed.as_view(), witness_point, &mut *channel);
+		} = ring_switch::prove(alloc, witness_packed.as_view(), &eval_point, &mut *channel);
 
-		// Prove oracle relations via channel (runs BaseFold internally). The intmul pushforward
-		// relation, when the IntMul reduction ran, was already queued inside phase 5.
-		channel.prove_oracle_relation(trace_oracle.clone(), rs_eq_ind.into(), sumcheck_claim);
+		// DP24 Cons. 3.1 steps 6-9: the sumcheck on `π·A` reduces the ring-switch claim to the
+		// point q'; the trace target `t = π(q')` goes in the clear and the PCS opens
+		// `<π, eq(q', ·)> = t`.
+		let pi_copy = FieldBuffer::from_view_in(alloc, witness_packed.as_view());
+		let ProveSingleOutput {
+			challenges: mut q_prime,
+			..
+		} = prove_single(
+			bivariate_product_prover(alloc, [pi_copy, rs_eq_ind], sumcheck_claim),
+			&mut *channel,
+		);
+		q_prime.reverse();
+		let target = evaluate(&witness_packed, &q_prime);
+		let transparent = eq_ind_partial_eval_in::<_, P>(alloc, &q_prime);
+		channel.prove_oracle_relation_scaled(trace_oracle.clone(), transparent.into(), target);
 		channel.return_oracle(trace_oracle, witness_packed);
 
 		drop(pcs_guard);
@@ -407,7 +490,7 @@ where
 			.iop_compiler
 			.create_channel_without_zk_from_transcript::<H, Challenger_, _, _>(transcript, alloc);
 		self.iop_prover
-			.prove::<_, P, _>(witness, &mut channel, &alloc)?;
+			.prove::<_, P, _>(witness, None, &mut channel, &alloc)?;
 		channel.finish();
 		Ok(())
 	}
@@ -494,6 +577,30 @@ pub fn pack_witness<P: PackedField<Scalar = B128>, A: Allocator>(
 	padded_witness_elems.resize(len, P::default());
 
 	Ok(FieldBuffer::new(log_witness_elems, padded_witness_elems))
+}
+
+/// Packs the hidden words into π in Layout-I: element `2p + 1` packs words
+/// `2p, 2p + 1`; the even elements hold `fill_values` (element, value) and zeros elsewhere.
+///
+/// # Errors
+///
+/// Returns an error when the words do not fit in `2^(log_witness_elems - 1)` field elements.
+fn pack_witness_parity<P: PackedField<Scalar = B128>, A: Allocator>(
+	alloc: &A,
+	log_witness_elems: usize,
+	witness: &[Word],
+	fill_values: &[(usize, B128)],
+) -> Result<FieldVec<P, A>, Error> {
+	let packed = pack_witness::<P, _>(alloc, log_witness_elems - 1, witness)?;
+	let mut out = FieldBuffer::<P, _>::zeros_in(alloc, log_witness_elems);
+	for (p, value) in packed.iter_scalars().enumerate() {
+		out.set(2 * p + 1, value);
+	}
+	for &(element, value) in fill_values {
+		debug_assert_eq!(element % 2, 0, "Layout-I fill elements are even");
+		out.set(element, value);
+	}
+	Ok(out)
 }
 
 /// Evaluates the leading `N_COLS` operands of every constraint against the witness, one

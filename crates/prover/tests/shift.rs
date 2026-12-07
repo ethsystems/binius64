@@ -11,14 +11,12 @@ use binius_core::{
 	},
 	word::Word,
 };
-use binius_field::{BinaryField, Rijndael8b};
+use binius_field::BinaryField;
 use binius_frontend::{CircuitBuilder, Wire};
 use binius_ip_prover::channel::IPProverChannel;
 use binius_math::{
-	BinarySubspace,
 	inner_product::{inner_product, inner_product_buffers},
 	multilinear::eq::eq_ind_partial_eval,
-	univariate::EvaluationDomain,
 };
 use binius_prover::{
 	fold_word::BitAxisFolder,
@@ -291,16 +289,11 @@ fn compute_binmul_images(constraints: &[BmulConstraint], witness: &ValueVec) -> 
 }
 
 // Evaluate the image of the witness applied to the AND or IMUL constraints
-// Univariate point is `r_zhat_prime`, multilinear point tensor-expanded is `r_x_tensor`.
+// Bit point is `r_i`, multilinear point tensor-expanded is `r_x_tensor`.
 //
 // The tensor may span more rows than the image: the rows past it are empty padding.
-fn evaluate_image<F: BinaryField>(
-	subspace: &BinarySubspace<F>,
-	image: &[Word],
-	r_zhat_prime: F,
-	r_x_tensor: &[F],
-) -> F {
-	let l_tilde = subspace.lagrange_evals_buffer(r_zhat_prime);
+fn evaluate_image<F: BinaryField>(r_i: &[F], image: &[Word], r_x_tensor: &[F]) -> F {
+	let l_tilde = eq_ind_partial_eval::<F>(r_i);
 	let univariate = image
 		.iter()
 		.map(|&word| {
@@ -359,27 +352,27 @@ fn test_shift_prove_and_verify() {
 		let intmul_is_empty = cs.imul_constraints.is_empty();
 		let binmul_is_empty = cs.bmul_constraints.is_empty();
 
-		// Sample univariate eval point — the bitand and intmul operators share
-		// `r_zhat_prime` so the verifier can compute `h_op_evals` once for both.
-		let r_zhat_prime = F::random(&mut rng);
-
-		let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
+		// Sample the bit point — the bitand and intmul operators share `r_i` so the verifier can
+		// compute `h_op_evals` once for both.
+		let r_i = (0..Word::LOG_BITS)
+			.map(|_| F::random(&mut rng))
+			.collect::<Vec<_>>();
 
 		let bitand_evals = compute_bitand_images(&cs.and_constraints, &value_vec)
-			.map(|image| evaluate_image(&subspace, &image, r_zhat_prime, r_x_tensor.as_ref()));
+			.map(|image| evaluate_image(&r_i, &image, r_x_tensor.as_ref()));
 
 		let intmul_evals: [F; 4] = if intmul_is_empty {
 			[F::ZERO; 4]
 		} else {
 			compute_intmul_images(&cs.imul_constraints, &value_vec)
-				.map(|image| evaluate_image(&subspace, &image, r_zhat_prime, r_x_tensor.as_ref()))
+				.map(|image| evaluate_image(&r_i, &image, r_x_tensor.as_ref()))
 		};
 
 		let binmul_evals: [F; 6] = if binmul_is_empty {
 			[F::ZERO; 6]
 		} else {
 			compute_binmul_images(&cs.bmul_constraints, &value_vec)
-				.map(|image| evaluate_image(&subspace, &image, r_zhat_prime, r_x_tensor.as_ref()))
+				.map(|image| evaluate_image(&r_i, &image, r_x_tensor.as_ref()))
 		};
 
 		// Build prover's constraint system
@@ -406,10 +399,9 @@ fn test_shift_prove_and_verify() {
 			value_vec.non_public(),
 			OperandClaims {
 				r_x: r_x.clone(),
-				r_zhat_prime,
+				r_i: r_i.clone(),
 				evals: operand_claims.clone(),
 			},
-			&subspace,
 			&mut prover_transcript,
 			&GlobalAllocator,
 		);
@@ -443,8 +435,7 @@ fn test_shift_prove_and_verify() {
 			&wiring,
 			public_eval,
 			&r_x,
-			&subspace,
-			&r_zhat_prime,
+			&r_i,
 			&verifier_output,
 			&mut verifier_transcript,
 		)

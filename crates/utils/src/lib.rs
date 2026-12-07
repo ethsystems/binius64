@@ -12,6 +12,7 @@ pub mod rand;
 pub mod rayon;
 pub mod serialization;
 pub mod strided_array;
+pub mod zk_fill;
 
 pub use bytes;
 pub use serialization::{

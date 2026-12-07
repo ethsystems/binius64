@@ -151,27 +151,21 @@ fn a_pooled_encode_stops_allocating_the_codeword_globally() {
 	let (params, _) =
 		FRIParams::optimal_for_batch(merkle_prover.scheme(), &[OracleSpec::new_zk(LOG_DIM)], 1, 32);
 	let message = random_field_buffer::<PackedGhash1x128b>(&mut rng, LOG_DIM);
+	let mask = |position: u64| B128::new(position.into());
 
 	// Warm both paths, so neither count includes one-off setup unrelated to the allocator.
 	let pool = BufferPool::new();
-	drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), &mut rng, &GlobalAllocator));
-	drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), &mut rng, &&pool));
+	drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), mask, &GlobalAllocator));
+	drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), mask, &&pool));
 
 	let global_allocs = count_large_allocs(|| {
 		for _ in 0..COMMITS {
-			drop(fri::encode_masked(
-				&params,
-				0,
-				&ntt,
-				message.as_view(),
-				&mut rng,
-				&GlobalAllocator,
-			));
+			drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), mask, &GlobalAllocator));
 		}
 	});
 	let pooled_allocs = count_large_allocs(|| {
 		for _ in 0..COMMITS {
-			drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), &mut rng, &&pool));
+			drop(fri::encode_masked(&params, 0, &ntt, message.as_view(), mask, &&pool));
 		}
 	});
 

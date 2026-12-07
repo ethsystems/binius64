@@ -198,7 +198,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 		0,
 		&setup.ntt,
 		witness.as_view(),
-		&mut rng,
+		|position| binius_field::Random::random(StdRng::seed_from_u64(seed ^ position)),
 		&GlobalAllocator,
 	);
 
@@ -220,7 +220,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 
 	// Fold the interleaved (pi || omega) codeword to pi' = (1 - gamma) pi + gamma omega.
 	let gamma: B128 = IPProverChannel::sample(&mut channel);
-	let mut witness_prime = witness.clone();
+	let mut witness_prime = witness;
 	let broadcast = P::broadcast(gamma);
 	(witness_prime.as_mut(), mask.as_ref())
 		.into_par_iter()

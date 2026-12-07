@@ -32,8 +32,8 @@ pub struct OperandClaims<F: Field> {
 	/// Every operation is claimed at the whole point, its matrix padded with empty rows; see
 	/// [`padding_scales`].
 	pub r_x: Vec<F>,
-	/// The univariate challenge folding the bit axis, shared by every operation.
-	pub r_zhat_prime: F,
+	/// The bit point `r_I` folding the bit axis by `eq(r_I, ·)`, shared by every operation.
+	pub r_i: Vec<F>,
 	/// One evaluation per operand column, the four operations' runs in [`OPERATION_ARITIES`]
 	/// order.
 	pub evals: Vec<F>,
@@ -56,14 +56,14 @@ impl<F: Field> OperandClaims<F> {
 	///
 	/// - `cs`: the constraint system, whose row counts pick each operation's padding factor.
 	/// - `log_instances`: the instance variables at the low end of the point.
-	/// - `z_challenge`: the univariate challenge, shared by every operation.
+	/// - `r_i`: the bit point, shared by every operation.
 	/// - `rerand`: the sumcheck's output, with the IntMul operand evaluations before the BinMul
 	///   ones.
 	/// - `sample`: draws the constraint point's extra challenges from the transcript.
 	pub fn from_rerand(
 		cs: &ConstraintSystem,
 		log_instances: usize,
-		z_challenge: F,
+		r_i: Vec<F>,
 		rerand: &RerandOutput<F>,
 		sample: impl FnMut() -> F,
 	) -> Self {
@@ -97,11 +97,7 @@ impl<F: Field> OperandClaims<F> {
 			.collect::<Vec<_>>();
 		debug_assert_eq!(evals.len(), OPERATION_ARITIES.iter().sum::<usize>());
 
-		Self {
-			r_x,
-			r_zhat_prime: z_challenge,
-			evals,
-		}
+		Self { r_x, r_i, evals }
 	}
 
 	/// Draws the batching challenges and folds their weights into the claims.
@@ -124,7 +120,7 @@ impl<F: Field> OperandClaims<F> {
 
 		PreparedOperandClaims {
 			batched_eval,
-			r_zhat_prime: self.r_zhat_prime,
+			r_i: self.r_i,
 			r_x_tensor: eq_ind_partial_eval::<F>(&self.r_x).into_inner(),
 			operand_weights,
 		}
@@ -145,8 +141,8 @@ pub struct PreparedOperandClaims<F: Field> {
 	/// This is the claim phase 1 hands its sumcheck, and it is the same value the verifier
 	/// computes from the operand evaluation claims before running its own.
 	pub batched_eval: F,
-	/// The univariate challenge folding the bit axis, shared by every operation.
-	pub r_zhat_prime: F,
+	/// The bit point `r_I` folding the bit axis by `eq(r_I, ·)`, shared by every operation.
+	pub r_i: Vec<F>,
 	/// The constraint table: the equality indicator of `r_x`, one weight per row of the padded
 	/// operation matrices, shared by every operation.
 	pub r_x_tensor: Vec<F>,
@@ -182,7 +178,7 @@ mod tests {
 		let mut channel = ProverTranscript::<StdChallenger>::default();
 		let prepared = OperandClaims {
 			r_x: Vec::new(),
-			r_zhat_prime: B128::ZERO,
+			r_i: Vec::new(),
 			evals: evals.clone(),
 		}
 		.prepare(&mut channel);

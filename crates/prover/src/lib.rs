@@ -31,6 +31,7 @@
 pub mod bit_matrix;
 mod error;
 pub mod fold_word;
+pub mod holography;
 pub mod protocols;
 mod prove;
 pub mod ring_switch;

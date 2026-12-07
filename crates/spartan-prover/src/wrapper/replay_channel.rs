@@ -174,6 +174,27 @@ impl<F: BinaryField> WordIPVerifierChannel<F> for ReplayChannel<F> {
 			.map(|value| self.alloc_inout_elem(value))
 			.collect()
 	}
+
+	fn eval_public_words(
+		&mut self,
+		constants: &[Word],
+		inout: &[Word],
+		r_j: &[Self::Elem],
+		r_y: &[Self::Elem],
+	) -> Self::Elem {
+		// One inout wire per packed statement element, matching the symbolic phase.
+		let packed = pack_words_concrete::<F, F>(inout)
+			.into_iter()
+			.map(|value| self.alloc_inout_elem(value))
+			.collect::<Vec<_>>();
+		binius_spartan_verifier::wrapper::eval_public_words(
+			constants,
+			&packed,
+			inout.len(),
+			r_j,
+			r_y,
+		)
+	}
 }
 
 impl<F: Field> IOPVerifierChannel<F> for ReplayChannel<F> {
@@ -203,6 +224,18 @@ impl<F: Field> IOPVerifierChannel<F> for ReplayChannel<F> {
 		// values.
 		let decrypted_claim = self.next_inout_elem();
 		self.assert_zero(claim - decrypted_claim)?;
+		Ok(())
+	}
+
+	fn verify_oracle_relation_scaled(
+		&mut self,
+		_oracle: Self::Oracle,
+		_transparent: TransparentEvalFn<Self::Elem>,
+		claim: Self::Elem,
+		scale: Self::Elem,
+	) -> Result<(), binius_iop::channel::Error> {
+		let target = self.next_inout_elem();
+		self.assert_zero(claim - scale * target)?;
 		Ok(())
 	}
 }

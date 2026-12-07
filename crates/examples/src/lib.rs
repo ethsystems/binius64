@@ -16,7 +16,10 @@ use binius_core::constraint_system::{ConstraintSystem, ValueVec};
 use binius_frontend::{CircuitBuilder, WitnessFiller};
 use binius_hash::sha256::Sha256HashSuite;
 use binius_hash_prover::ParallelHashSuite;
-use binius_prover::{KeyCollection, OptimalPackedB128, Prover, zk_config::ZKProver};
+use binius_prover::{
+	KeyCollection, OptimalPackedB128, Prover,
+	zk_config::{ProverRand, ZKProver},
+};
 use binius_utils::{DeserializeBytes, SerializeBytes};
 use binius_verifier::{
 	Verifier,
@@ -76,9 +79,9 @@ pub type StdVerifier = Verifier<Sha256HashSuite>;
 /// Standard prover using SHA256 compression
 pub type StdProver = Prover<OptimalPackedB128, Sha256HashSuite>;
 /// Standard ZK verifier using SHA256 compression
-pub type StdZKVerifier = ZKVerifier<Sha256HashSuite>;
+pub type StdZKVerifier = ZKVerifier<Sha256HashSuite, Sha256HashSuite>;
 /// Standard ZK prover using SHA256 compression
-pub type StdZKProver = ZKProver<OptimalPackedB128, Sha256HashSuite>;
+pub type StdZKProver = ZKProver<OptimalPackedB128, Sha256HashSuite, Sha256HashSuite>;
 
 /// Set up a non-ZK prover and verifier for the given constraint system using `H` as the
 /// Merkle hash suite.
@@ -104,18 +107,19 @@ where
 	Ok((verifier, prover))
 }
 
+/// A ZK verifier and prover hashing every leaf with `H`.
+pub type ZkPair<H> = (ZKVerifier<H, H>, ZKProver<OptimalPackedB128, H, H>);
+
 /// Set up a ZK prover and verifier for the given constraint system using `H` as the Merkle
 /// hash suite.
-pub fn setup_zk<H>(
-	cs: ConstraintSystem,
-	log_inv_rate: usize,
-) -> Result<(ZKVerifier<H>, ZKProver<OptimalPackedB128, H>)>
+pub fn setup_zk<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<ZkPair<H>>
 where
 	H: ParallelHashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("ZK setup", log_inv_rate).entered();
-	let verifier = ZKVerifier::<H>::setup(cs, log_inv_rate)?;
+	ensure_zk_rate(log_inv_rate)?;
+	let verifier = ZKVerifier::<H, H>::setup(cs)?;
 	let prover = ZKProver::setup(&verifier)?;
 	Ok((verifier, prover))
 }
@@ -133,13 +137,24 @@ where
 
 /// Set up only the ZK verifier (no prover) for the given constraint system using `H` as the
 /// Merkle hash suite. Cheaper than `setup_zk` when proving is not needed.
-pub fn setup_zk_verifier<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<ZKVerifier<H>>
+pub fn setup_zk_verifier<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<ZKVerifier<H, H>>
 where
 	H: ParallelHashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("ZK setup", log_inv_rate).entered();
-	Ok(ZKVerifier::<H>::setup(cs, log_inv_rate)?)
+	ensure_zk_rate(log_inv_rate)?;
+	Ok(ZKVerifier::<H, H>::setup(cs)?)
+}
+
+/// The ZK path commits at the rate `2^-10` only.
+fn ensure_zk_rate(log_inv_rate: usize) -> Result<()> {
+	anyhow::ensure!(
+		log_inv_rate == binius_verifier::pcs::params::LOG_INV_RATE,
+		"the ZK prover commits at log_inv_rate {}, not {log_inv_rate}",
+		binius_verifier::pcs::params::LOG_INV_RATE
+	);
+	Ok(())
 }
 
 /// Run the prover and return the raw proof transcript bytes.
@@ -156,7 +171,7 @@ where
 
 /// Run the ZK prover and return the raw proof transcript bytes.
 pub fn create_proof_zk<H>(
-	prover: &ZKProver<OptimalPackedB128, H>,
+	prover: &ZKProver<OptimalPackedB128, H, H>,
 	witness: &ValueVec,
 	message: Option<&[u8]>,
 ) -> Result<Vec<u8>>
@@ -167,11 +182,13 @@ where
 	let challenger = StdChallenger::default();
 	let _scope = tracing::info_span!("Prove").entered();
 	let mut prover_transcript = ProverTranscript::new(challenger);
-	let mut rng = rand::rng();
+	// The proof's randomness: a seed from the OS.
+	let rand = ProverRand::from_os().map_err(|err| anyhow::anyhow!("OS randomness: {err}"))?;
 	match message {
-		Some(message) => prover.prove_sig(witness, message, &mut rng, &mut prover_transcript)?,
-		None => prover.prove(witness, &mut rng, &mut prover_transcript)?,
+		Some(message) => prover.prove_sig(witness, message, rand, &mut prover_transcript)?,
+		None => prover.prove(witness, rand, &mut prover_transcript)?,
 	}
+
 	Ok(prover_transcript.finalize())
 }
 
@@ -194,7 +211,7 @@ where
 
 /// Verify a ZK proof given its raw transcript bytes.
 pub fn check_proof_zk<H>(
-	verifier: &ZKVerifier<H>,
+	verifier: &ZKVerifier<H, H>,
 	witness: &ValueVec,
 	proof_bytes: Vec<u8>,
 	message: Option<&[u8]>,
@@ -230,8 +247,8 @@ where
 }
 
 pub fn prove_verify_zk<H>(
-	verifier: &ZKVerifier<H>,
-	prover: &ZKProver<OptimalPackedB128, H>,
+	verifier: &ZKVerifier<H, H>,
+	prover: &ZKProver<OptimalPackedB128, H, H>,
 	witness: &ValueVec,
 	message: Option<&[u8]>,
 ) -> Result<()>

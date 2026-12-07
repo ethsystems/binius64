@@ -2,15 +2,16 @@
 
 //! The BitAnd sumcheck, batched with the multiplication reductions' operand-column MLE-checks.
 //!
-//! After the univariate skip, the BitAnd claim `g(z)` is the MLE-check
+//! After the bit-index rounds, the BitAnd claim `s_I` is the MLE-check
 //!
 //! ```text
-//! g(z) = sum_x eq(x, r_x) * (A(z, x) * B(z, x) - C(z, x))
+//! s_I = sum_x eq(x, r_x) * (A(r_I, x) * B(r_I, x) - C(r_I, x))
 //! ```
 //!
-//! at the zerocheck point `r_x`. Each operand column of an IntMul or BinMul reduction carries one
-//! claim per bit at that reduction's own point `rho`. The Lagrange weights at `z` fold them to one
-//! MLE-check per column, `alpha = sum_x eq(x, rho) * Z(z, x)`, with no transcript traffic.
+//! at the zerocheck point `r_x`, with `Z(r_I, x) = sum_i eq(r_I, i) * Z(i, x)`. Each operand
+//! column of an IntMul or BinMul reduction carries one claim per bit at that reduction's own point
+//! `rho`. The bit weights `eq(r_I, ·)` fold them to one MLE-check per column,
+//! `alpha = sum_x eq(x, rho) * Z(r_I, x)`, with no transcript traffic.
 //!
 //! One sumcheck in plain form proves all of them, batched by powers of one challenge `theta`,
 //! BitAnd first. It runs over the longest summand's variables. A shorter summand is zero-padded on
@@ -51,7 +52,7 @@ pub const SUMCHECK_DEGREE: usize = 3;
 pub struct RerandOutput<F> {
 	/// The unified point `r*`, low-to-high. Its length is the longest summand's variable count.
 	pub eval_point: Vec<F>,
-	/// The evaluations of `A`, `B` and `C`, folded at `z`, at `eval_point[..r_x.len()]`.
+	/// The evaluations of `A`, `B` and `C`, folded at `r_I`, at `eval_point[..r_x.len()]`.
 	pub bitand_evals: [F; 3],
 	/// One evaluation per operand column, flattened in input order, each at
 	/// `eval_point[..point.len()]` for its reduction's point.
@@ -66,14 +67,14 @@ pub struct RerandOutput<F> {
 /// # Arguments
 ///
 /// * `zerocheck_challenges` - the BitAnd summand's point `r_x`.
-/// * `bitand_claim` - the univariate-skip polynomial at `z`, `g(z)`.
-/// * `lagrange` - the Lagrange weights at `z` on the 64-point domain.
+/// * `bitand_claim` - the bit-index rounds' claim `s_I`.
+/// * `lagrange` - the bit weights `eq(r_I, ·)`, one per bit of a word.
 /// * `operands` - the operand claims of each multiplication reduction.
 /// * `channel` - the verifier channel.
 ///
 /// # Soundness
 ///
-/// The per-bit claims of `operands` must be in the transcript before `z` was drawn. Otherwise a
+/// The per-bit claims of `operands` must be in the transcript before `r_I` was drawn. Otherwise a
 /// prover can choose them as a function of the weights that fold them.
 ///
 /// # Errors

@@ -4,17 +4,21 @@
 use std::marker::PhantomData;
 
 use binius_core::{
-	constraint_system::{ConstraintSystem, InoutSegment},
+	constraint_system::{ConstraintSystem, InoutSegment, zk_pi::PiLayout},
 	word::Word,
 };
-use binius_field::{BinaryField, ExtensionField, FieldOps, Rijndael8b as B8};
+use binius_field::{ExtensionField, Field, FieldOps};
 use binius_hash::HashSuite;
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler,
 	channel::{IOPVerifierChannel, OracleSpec, oracle_setup::OracleSetupChannel},
 };
-use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
-use binius_math::{BinarySubspace, univariate::EvaluationDomain};
+use binius_ip::{
+	channel::{IPVerifierChannel, WordIPVerifierChannel},
+	mlecheck,
+	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
+};
+use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_utils::DeserializeBytes;
 use digest::Output;
@@ -26,11 +30,11 @@ use crate::{
 	fri::{ConstantArityStrategy, FRIParams, calculate_n_test_queries},
 	merkle_tree::BinaryMerkleTreeScheme,
 	protocols::{
-		bitand::{AndCheckOutput, UnivariateSkipOutput, verify_univariate_skip},
-		rerand::{self, OperandClaims},
+		bitand::AndCheckOutput,
+		rerand::{self, OperandClaims, RerandOutput},
 		shift::{self, WiringEvalClaim, WiringInfo},
 	},
-	reduction::{ReductionOutput, reduce_constraints, verify_public_eval},
+	reduction::{ReductionOutput, reduce_constraints},
 	ring_switch,
 };
 
@@ -47,23 +51,37 @@ pub struct IOPVerifier {
 	log_public_words: usize,
 	/// The constraint system's wiring matrix.
 	wiring: WiringInfo,
+	/// How the committed trace π holds the hidden words: `None` for a transparent proof (the words
+	/// packed in order, no fill), else the hiding layout.
+	pi_layout: Option<PiLayout>,
 }
 
 impl IOPVerifier {
 	/// Constructs an IOP verifier for a constraint system.
 	///
-	/// The constraint system must already be validated via [`ConstraintSystem::validate`].
+	/// The constraint system must already be validated via [`ConstraintSystem::validate`]; with a
+	/// hiding layout it must be the one `binius_core::constraint_system::zk_pi::prepare` returned.
 	///
 	/// # Panics
 	///
 	/// Panics if the wiring matrix's addresses do not fit; see [`WiringInfo::new`].
-	pub fn new(constraint_system: ConstraintSystem, log_public_words: usize) -> Self {
+	pub fn new(
+		constraint_system: ConstraintSystem,
+		log_public_words: usize,
+		pi_layout: Option<PiLayout>,
+	) -> Self {
 		let wiring = WiringInfo::new(&constraint_system, InoutSegment::Public);
 		Self {
 			constraint_system,
 			log_public_words,
 			wiring,
+			pi_layout,
 		}
+	}
+
+	/// The layout of the hiding trace π, `None` for a transparent proof.
+	pub const fn pi_layout(&self) -> Option<PiLayout> {
+		self.pi_layout
 	}
 
 	/// Returns the constraint system.
@@ -86,14 +104,12 @@ impl IOPVerifier {
 		self.log_public_words
 	}
 
-	/// Returns log2 of the number of field elements in the packed trace.
+	/// Returns log2 of the number of field elements in the packed trace π, `ℓπ`.
 	///
 	/// The trace oracle commits only the witness's hidden segment; the public segment is a
 	/// verifier-known polynomial. The shift reduction claims that segment over the shared
 	/// word-index space, which spans the wider of the two segments, so the oracle covers
-	/// `log_segment_words` words. That is the hidden segment's own length for every system
-	/// whose private values outnumber its public ones, and the committed words above the
-	/// hidden segment are zero.
+	/// `log_segment_words` words, plus the parity variable of Layout-I.
 	///
 	/// ## Preconditions
 	/// * the wider segment spans at least one field element's worth of words, which every system
@@ -107,14 +123,23 @@ impl IOPVerifier {
 			"the committed trace is a whole number of field elements, so the wider value \
 			 segment spans at least that many words"
 		);
-		log_segment_words - LOG_WORDS_PER_ELEM
+		let parity_vars = match self.pi_layout {
+			Some(layout) => layout.parity_vars(),
+			None => 0,
+		};
+		log_segment_words - LOG_WORDS_PER_ELEM + parity_vars
 	}
 
-	/// Returns the number of field elements the committed trace words fill.
+	/// Returns the number of field elements of π that carry content: the packed words, or, with
+	/// a hiding layout, all of π (its fill reaches the top elements).
 	pub const fn n_witness_elems(&self) -> usize {
-		self.constraint_system
-			.n_hidden_words(InoutSegment::Public)
-			.div_ceil(1 << LOG_WORDS_PER_ELEM)
+		match self.pi_layout {
+			Some(_) => 1 << self.log_witness_elems(),
+			None => self
+				.constraint_system
+				.n_hidden_words(InoutSegment::Public)
+				.div_ceil(1 << LOG_WORDS_PER_ELEM),
+		}
 	}
 
 	/// Returns log2 of the number of words in the committed trace.
@@ -178,17 +203,6 @@ impl IOPVerifier {
 			});
 		}
 
-		// The shift reduction reads the whole public segment, which is the constants followed by
-		// the inout values — the order the value vector places them in. The constants are fixed by
-		// the constraint system, so they lift into the channel's word type as themselves.
-		let public = self
-			.constraint_system
-			.constants
-			.iter()
-			.map(|&word| Channel::Word::from(word))
-			.chain(inout.iter().cloned())
-			.collect::<Vec<_>>();
-
 		let _verify_guard =
 			tracing::info_span!("Verify", operation = "verify", perfetto_category = "operation")
 				.entered();
@@ -203,7 +217,7 @@ impl IOPVerifier {
 		// A single circuit has no instance coordinates, so `r_rho` is empty.
 		let ReductionOutput {
 			r_x,
-			z_challenge,
+			r_i,
 			operand_claims,
 			..
 		} = reduce_constraints(cs, 0, channel)?;
@@ -237,15 +251,13 @@ impl IOPVerifier {
 				perfetto_category = "phase"
 			)
 			.entered();
-			let public_eval =
-				verify_public_eval(cs, InoutSegment::Public, &public, r_j, r_y, channel)?;
-			let shift_domain = BinarySubspace::<B8>::with_dim(Word::LOG_BITS).isomorphic::<B128>();
+			// M1: the public segment is evaluated from the statement, with no prover message.
+			let public_eval = channel.eval_public_words(&cs.constants, inout, r_j, r_y);
 			shift::check_eval::<B128, _>(
 				&self.wiring,
 				public_eval,
 				&r_x,
-				&shift_domain,
-				&z_challenge,
+				&r_i,
 				&shift_output,
 				channel,
 			)?
@@ -259,25 +271,31 @@ impl IOPVerifier {
 		)
 		.entered();
 
-		// Ring-switching verification of the witness claim.
-		// Without instance coordinates, the trace opens at `r_j || r_y`.
-		let eval_point = [r_j.as_slice(), r_y].concat();
+		// Ring-switching verification of the witness claim. Without instance coordinates, the
+		// trace opens at `r_j || r_y` (Layout-I: with the parity coordinate 1).
+		let eval_point = trace_point(self.pi_layout, r_j, r_y);
 		let ring_switch::RingSwitchVerifyOutput {
 			eq_r_double_prime,
 			sumcheck_claim,
 		} = ring_switch::verify(witness_eval.clone(), &eval_point, channel)?;
 
+		// M8 (DP24 Cons. 3.1 steps 6-9): reduce the ring-switch claim `Σ_w π(w)·A(w)` to the
+		// point q', where `s_8 = A(q')·π(q')`. The trace target `t = π(q')` comes in the clear and
+		// the PCS opens `<π, eq(q', ·)> = t`.
+		let SumcheckOutput {
+			eval: s_8,
+			challenges: mut q_prime,
+		} = verify_sumcheck(self.log_witness_elems(), 2, sumcheck_claim, channel)?;
+		q_prime.reverse();
+
 		let log_packing = <B128 as ExtensionField<B1>>::LOG_DEGREE;
-		let eval_point_high = eval_point[log_packing..].to_vec();
-
-		let transparent = Box::new(move |point: &[Channel::Elem]| {
-			ring_switch::eval_rs_eq(&eval_point_high, point, eq_r_double_prime.as_ref())
-		});
-
-		// Verify oracle relations (runs BaseFold internally and verifies the product check). The
-		// intmul pushforward relation, when the IntMul reduction ran, was already queued inside
-		// phase 5.
-		channel.verify_oracle_relation(trace_oracle, transparent, sumcheck_claim)?;
+		let a_q = ring_switch::eval_rs_eq_closed(
+			&eval_point[log_packing..],
+			&q_prime,
+			eq_r_double_prime.as_ref(),
+		);
+		let transparent = Box::new(move |point: &[Channel::Elem]| eq_ind(&q_prime, point));
+		channel.verify_oracle_relation_scaled(trace_oracle, transparent, s_8, a_q)?;
 
 		drop(pcs_guard);
 
@@ -334,7 +352,7 @@ where
 
 		let log_public_words = constraint_system.log_public_words(InoutSegment::Public);
 
-		let iop_verifier = IOPVerifier::new(constraint_system, log_public_words);
+		let iop_verifier = IOPVerifier::new(constraint_system, log_public_words, None);
 
 		// A plain `Verifier` produces a transparent (non-ZK) proof, so the witness oracle is not
 		// masked.
@@ -430,61 +448,94 @@ where
 	}
 }
 
-/// Verifies the batched BitAnd check: `A & B == C` on every row.
+/// The point π is opened at for a hidden-segment claim at `r_j ‖ r_y`: the same point, with the
+/// coordinate 1 inserted after `r_y,0` in Layout-I, whose words sit at odd
+/// elements.
+pub fn trace_point<E: Clone + From<B128>>(
+	pi_layout: Option<PiLayout>,
+	r_j: &[E],
+	r_y: &[E],
+) -> Vec<E> {
+	let (r_y_low, r_y_high) = r_y.split_at(LOG_WORDS_PER_ELEM);
+	let parity = match pi_layout {
+		Some(PiLayout::I) => vec![E::from(B128::ONE)],
+		_ => Vec::new(),
+	};
+	chain!(r_j, r_y_low, &parity, r_y_high).cloned().collect()
+}
+
+/// Verifies the BitAnd reduction: `A & B == C` on every row (M2 + M3 and M7′, no
+/// univariate skip).
 ///
-/// This is the univariate-skip zerocheck of `A(Z, X) * B(Z, X) - C(Z, X) == 0` for all rows
-/// `(Z, X)`, where `Z` is the bit index within a 64-bit word and `X` is the row index. Its
-/// multilinear rounds are one sumcheck with the operand-column MLE-checks of `operands`; see
-/// [`rerand`].
+/// The summand `F(X, I) = A(X, I)·B(X, I) − C(X, I)` runs over the constraint index `X`, low, and
+/// the bit index `I` (6 variables, `I_0` the word's LSB), high. Its zerocheck point is
+/// `τ_X ‖ τ_I`: `τ_X` opens with the fixed small-field constants, then samples the rest; `τ_I` is
+/// sampled after it. The MLE-check binds from the top, so the 6 bit variables go first, which
+/// yields the bit point `r_I` and the claim `s_I = Σ_x eq(τ_X, x)·F(x, r_I)`.
+///
+/// - **Case S** (no multiplication operands): the MLE-check runs on through `X`; the prover sends
+///   `A`, `B` at `(r_X, r_I)` and `C` is derived as `A·B − s` (M7′).
+/// - **Case M**: `s_I` is proven by the batched sumcheck of [`rerand`] with the bit weights
+///   `eq(r_I, ·)`.
 ///
 /// # Arguments
 ///
 /// - `log_constraint_count`: base-2 logarithm of the row count — the operand column length, which
 ///   the prover zero-pads up to a power of two. The single-instance verifier passes `ceil(log2(n))`
-///   for `n` AND constraints; the batched M4 verifier adds its log instance count, since one row
-///   there is an (instance, constraint) pair.
-/// - `eval_domain`: the univariate-skip domain, one dimension above the 64-bit word, already lifted
-///   to `F`. The caller passes it so it matches the shift reduction's domain by construction.
+///   for `n` AND constraints; the batched M4 verifier adds its log instance count.
 /// - `operands`: the multiplication reductions' per-bit operand claims. They must be in the
-///   transcript before this runs, since it draws the challenge that folds them.
+///   transcript before this runs, since it draws the bit point that folds them.
 /// - `channel`: the verifier channel that reads messages and redraws Fiat-Shamir challenges.
 ///
 /// # Errors
 ///
-/// Returns an error if any sumcheck round message or the final consistency check fails.
-pub fn verify_bitand_reduction<F, C>(
+/// Returns an error if any round message or the final consistency check fails.
+pub fn verify_bitand_reduction<C>(
 	log_constraint_count: usize,
-	eval_domain: &BinarySubspace<F>,
 	operands: &[OperandClaims<'_, C::Elem>],
 	channel: &mut C,
 ) -> Result<AndCheckOutput<C::Elem>, Error>
 where
-	F: BinaryField + From<B8>,
-	C: IPVerifierChannel<F>,
-	// Used to make deterministic basis challenges symbolic
-	C::Elem: From<F>,
+	C: IPVerifierChannel<B128>,
+	C::Elem: From<B128>,
 {
 	let small_field_zerocheck_challenges = PROVER_SMALL_FIELD_ZEROCHECK_CHALLENGES
 		.into_iter()
 		.take(log_constraint_count)
-		.map(|b8_val| C::Elem::from(F::from(b8_val)))
+		.map(|b8_val| C::Elem::from(B128::from(b8_val)))
 		.collect::<Vec<_>>();
-
 	let big_field_zerocheck_challenges =
 		channel.sample_many(log_constraint_count - small_field_zerocheck_challenges.len());
+	let tau_x = chain!(small_field_zerocheck_challenges, big_field_zerocheck_challenges)
+		.collect::<Vec<_>>();
+	let tau_i = channel.sample_many(Word::LOG_BITS);
 
-	let zerocheck_challenges =
-		chain!(small_field_zerocheck_challenges, big_field_zerocheck_challenges)
-			.collect::<Vec<_>>();
+	if operands.is_empty() {
+		let point = [tau_x.as_slice(), &tau_i].concat();
+		let SumcheckOutput {
+			eval,
+			challenges: mut r,
+		} = mlecheck::verify(&point, 2, C::Elem::zero(), channel)?;
+		r.reverse();
+		let r_i = r.split_off(log_constraint_count);
+		let [a, b] = channel.recv_array::<2>()?;
+		let c = a.clone() * b.clone() - eval;
+		return Ok(AndCheckOutput {
+			r_i,
+			rerand: RerandOutput {
+				eval_point: r,
+				bitand_evals: [a, b, c],
+				operand_evals: Vec::new(),
+			},
+		});
+	}
 
-	let UnivariateSkipOutput { z_challenge, claim } = verify_univariate_skip(channel, eval_domain)?;
-	// The operand columns fold over the 64-point domain: the skip domain less its top dimension.
-	let lagrange = eval_domain
-		.reduce_dim(Word::LOG_BITS)
-		.lagrange_evals(&z_challenge);
-	let rerand = rerand::verify(&zerocheck_challenges, claim, &lagrange, operands, channel)?;
-	Ok(AndCheckOutput {
-		z_challenge,
-		rerand,
-	})
+	let SumcheckOutput {
+		eval: s_i,
+		challenges: mut r_i,
+	} = mlecheck::verify(&tau_i, 2, C::Elem::zero(), channel)?;
+	r_i.reverse();
+	let bit_weights = eq_ind_partial_eval_scalars(&r_i);
+	let rerand = rerand::verify(&tau_x, s_i, &bit_weights, operands, channel)?;
+	Ok(AndCheckOutput { r_i, rerand })
 }

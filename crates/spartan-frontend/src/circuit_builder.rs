@@ -47,8 +47,8 @@ pub trait CircuitBuilder {
 
 	/// Runtime-arity variant of [`hint`](Self::hint): takes a slice of input wires and an
 	/// `out_len`, with a closure mapping the input values to `out_len` output values. Emits no
-	/// constraints; the outputs are public-derivable (allocated in the derived segment) iff every
-	/// input is, matching [`hint`](Self::hint). The closure is invoked at most once —
+	/// constraints; the outputs are private wires, matching [`hint`](Self::hint). The closure is
+	/// invoked at most once —
 	/// value-generating builders run it, the symbolic builder skips it.
 	fn hint_varsize<H: FnOnce(&[Self::Field]) -> Vec<Self::Field>>(
 		&mut self,
@@ -104,7 +104,6 @@ pub enum WireStatus {
 pub struct ConstraintSystemIR<F: Field> {
 	pub(crate) constant_alloc: WireAllocator,
 	pub(crate) public_alloc: WireAllocator,
-	pub(crate) derived_alloc: WireAllocator,
 	pub(crate) precommit_alloc: WireAllocator,
 	pub(crate) private_alloc: WireAllocator,
 	pub(crate) constants: HashMap<F, u32>,
@@ -162,27 +161,11 @@ impl<F: Field> ConstraintSystemIR<F> {
 			.map(|&status| !matches!(status, WireStatus::Pruned))
 			.collect();
 
-		// A derived wire needs a public slot iff it is referenced by a surviving constraint. Scan
-		// the (now fully folded) mul constraints for derived ids; intermediate derived wires that
-		// feed only other derived wires are referenced nowhere and get no slot — the generators
-		// compute them inline and `layout.get` returns `None`.
-		let mut derived_alive = vec![false; self.derived_alloc.n_wires as usize];
-		for MulConstraint { a, b, c } in &self.mul_constraints {
-			for operand in [a, b, c] {
-				for wire in operand.wires() {
-					if wire.kind == WireKind::Derived {
-						derived_alive[wire.id as usize] = true;
-					}
-				}
-			}
-		}
-
 		// Create WitnessLayout
 		let layout = WitnessLayout::sparse(
 			constants.clone(),
 			self.public_alloc.n_wires,
 			self.precommit_alloc.n_wires,
-			&derived_alive,
 			&private_alive,
 		);
 
@@ -243,7 +226,6 @@ impl<F: Field> ConstraintBuilder<F> {
 			ir: ConstraintSystemIR {
 				constant_alloc: WireAllocator::new(WireKind::Constant),
 				public_alloc: WireAllocator::new(WireKind::InOut),
-				derived_alloc: WireAllocator::new(WireKind::Derived),
 				precommit_alloc: WireAllocator::new(WireKind::Precommit),
 				private_alloc: WireAllocator::new(WireKind::Private),
 				constants: HashMap::new(),
@@ -264,6 +246,12 @@ impl<F: Field> ConstraintBuilder<F> {
 
 	pub fn build(self) -> ConstraintSystemIR<F> {
 		self.ir
+	}
+
+	fn alloc_private(&mut self) -> ConstraintWire {
+		let wire = self.ir.private_alloc.alloc();
+		self.ir.private_wires_status.push(WireStatus::Unknown);
+		wire
 	}
 }
 
@@ -293,12 +281,9 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 		}
 	}
 
+	// Every operation allocates a private wire and emits
+	// its constraint, even over public inputs, so the public segment is `[constants | inout]`.
 	fn add(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		// If both inputs are public-derivable, the sum is too: allocate a derived wire in the
-		// public segment and emit no constraint. The verifier recomputes it itself.
-		if lhs.kind.is_public() && rhs.kind.is_public() {
-			return self.ir.derived_alloc.alloc();
-		}
 		let out = self.ir.private_alloc.alloc();
 		self.ir.private_wires_status.push(WireStatus::Unknown);
 		self.ir
@@ -308,11 +293,6 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 	}
 
 	fn mul(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		// If both inputs are public-derivable, the product is too: allocate a derived wire and emit
-		// no multiplication constraint.
-		if lhs.kind.is_public() && rhs.kind.is_public() {
-			return self.ir.derived_alloc.alloc();
-		}
 		let out = self.ir.private_alloc.alloc();
 		self.ir.private_wires_status.push(WireStatus::Unknown);
 		self.ir.mul_constraints.push(MulConstraint {
@@ -325,43 +305,19 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 
 	fn hint<H: Fn([F; IN]) -> [F; OUT], const IN: usize, const OUT: usize>(
 		&mut self,
-		inputs: [Self::Wire; IN],
+		_inputs: [Self::Wire; IN],
 		_f: H,
 	) -> [Self::Wire; OUT] {
-		// A hint over only public-derivable inputs is itself public-derivable. (Hints emit no
-		// constraints regardless; only the allocator choice changes.)
-		let derived = inputs.iter().all(|wire| wire.kind.is_public());
-		array::from_fn(|_| {
-			if derived {
-				self.ir.derived_alloc.alloc()
-			} else {
-				let wire = self.ir.private_alloc.alloc();
-				self.ir.private_wires_status.push(WireStatus::Unknown);
-				wire
-			}
-		})
+		array::from_fn(|_| self.alloc_private())
 	}
 
 	fn hint_varsize<H: FnOnce(&[F]) -> Vec<F>>(
 		&mut self,
-		inputs: &[Self::Wire],
+		_inputs: &[Self::Wire],
 		out_len: usize,
 		_f: H,
 	) -> Vec<Self::Wire> {
-		// A hint over only public-derivable inputs is itself public-derivable. (Hints emit no
-		// constraints regardless; only the allocator choice changes.)
-		let derived = inputs.iter().all(|wire| wire.kind.is_public());
-		(0..out_len)
-			.map(|_| {
-				if derived {
-					self.ir.derived_alloc.alloc()
-				} else {
-					let wire = self.ir.private_alloc.alloc();
-					self.ir.private_wires_status.push(WireStatus::Unknown);
-					wire
-				}
-			})
-			.collect()
+		(0..out_len).map(|_| self.alloc_private()).collect()
 	}
 }
 
@@ -381,13 +337,6 @@ impl<F: Field> WitnessWire<F> {
 	pub const fn val(self) -> F {
 		self.val
 	}
-
-	/// Whether this wire's value lives in the public segment, i.e. is public-derivable. Drives the
-	/// derived-vs-private allocation choice, matching [`ConstraintBuilder`].
-	#[inline]
-	fn is_public(self) -> bool {
-		self.segment == WitnessSegment::Public
-	}
 }
 
 /// Generates witness values by evaluating circuit operations with concrete field elements.
@@ -404,7 +353,6 @@ impl<F: Field> WitnessWire<F> {
 /// Sharing an `Arc` gives that without cloning the layout, so the wrapper channels use it.
 #[derive(Debug)]
 pub struct WitnessGenerator<F: Field, LayoutRef = Arc<WitnessLayout<F>>> {
-	derived_alloc: WireAllocator,
 	private_alloc: WireAllocator,
 	public: Vec<F>,
 	precommit: Vec<F>,
@@ -422,7 +370,6 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> WitnessGenerator<F, 
 		let private = zeroed_vec(layout.private_size());
 
 		Self {
-			derived_alloc: WireAllocator::new(WireKind::Derived),
 			private_alloc: WireAllocator::new(WireKind::Private),
 			public,
 			precommit,
@@ -432,14 +379,10 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> WitnessGenerator<F, 
 		}
 	}
 
-	/// Allocates the output wire of an op, choosing the derived or private allocator from the input
-	/// kinds (matching [`ConstraintBuilder`]), and writes its value.
-	fn alloc_op_value(&mut self, all_derivable: bool, value: F) -> WitnessWire<F> {
-		let wire = if all_derivable {
-			self.derived_alloc.alloc()
-		} else {
-			self.private_alloc.alloc()
-		};
+	/// Allocates the private output wire of an op (matching [`ConstraintBuilder`]) and writes
+	/// its value.
+	fn alloc_op_value(&mut self, value: F) -> WitnessWire<F> {
+		let wire = self.private_alloc.alloc();
 		self.write_value(wire, value)
 	}
 
@@ -512,13 +455,11 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 	}
 
 	fn add(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		let all_derivable = lhs.is_public() && rhs.is_public();
-		self.alloc_op_value(all_derivable, lhs.val() + rhs.val())
+		self.alloc_op_value(lhs.val() + rhs.val())
 	}
 
 	fn mul(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		let all_derivable = lhs.is_public() && rhs.is_public();
-		self.alloc_op_value(all_derivable, lhs.val() * rhs.val())
+		self.alloc_op_value(lhs.val() * rhs.val())
 	}
 
 	fn hint<H: Fn([F; IN]) -> [F; OUT], const IN: usize, const OUT: usize>(
@@ -526,8 +467,7 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		inputs: [Self::Wire; IN],
 		f: H,
 	) -> [Self::Wire; OUT] {
-		let all_derivable = inputs.iter().all(|wire| wire.is_public());
-		f(inputs.map(WitnessWire::val)).map(|value| self.alloc_op_value(all_derivable, value))
+		f(inputs.map(WitnessWire::val)).map(|value| self.alloc_op_value(value))
 	}
 
 	fn hint_varsize<H: FnOnce(&[F]) -> Vec<F>>(
@@ -536,7 +476,6 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		out_len: usize,
 		f: H,
 	) -> Vec<Self::Wire> {
-		let all_derivable = inputs.iter().all(|wire| wire.is_public());
 		let input_vals: Vec<F> = inputs.iter().map(|wire| wire.val()).collect();
 		let outputs = f(&input_vals);
 		debug_assert_eq!(
@@ -546,36 +485,32 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		);
 		outputs
 			.into_iter()
-			.map(|value| self.alloc_op_value(all_derivable, value))
+			.map(|value| self.alloc_op_value(value))
 			.collect()
 	}
 }
 
-/// Wire type for [`InstanceGenerator`]: holds the field value of a public wire (a constant, inout,
-/// or derived value the verifier can compute) and is `None` for private/precommit wires, whose
-/// values the verifier does not know. A wire being `Some` mirrors [`WireKind::is_public`], so the
-/// derived-vs-private branching stays aligned with the other builders.
+/// Wire type for [`InstanceGenerator`]: holds the value of a wire the verifier can compute (a
+/// constant, an inout wire, or an operation on those alone) and is `None` for a wire that reads a
+/// precommit value, which the verifier does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicWire<F: Field>(Option<F>);
 
 impl<F: Field> PublicWire<F> {
-	/// The wire's value if it is public-derivable (constant, inout, or derived), else `None` for a
-	/// private/precommit wire whose value the verifier does not know.
+	/// The wire's value if the verifier can compute it, else `None`.
 	#[inline]
 	pub const fn value(self) -> Option<F> {
 		self.0
 	}
 }
 
-/// Reconstructs the public input vector `[constants | inout | derived]` on the verifier side by
-/// re-running the circuit function.
+/// Reconstructs the public input vector `[constants | inout]` on the verifier side by re-running
+/// the circuit function.
 ///
-/// Implements [`CircuitBuilder`] with [`PublicWire`] as the wire type, structurally mirroring
-/// [`WitnessGenerator`], but it only computes the *public* segment. The verifier lacks the secret
-/// (precommit) values, so private wires carry no value; by the soundness invariant a derived wire
-/// never reads a secret, so every derived value is computable from the real public inputs alone.
-/// Derived wires are allocated in the same order as [`ConstraintBuilder`], keeping their ids
-/// aligned so [`WitnessLayout::get`] resolves each to the correct public slot.
+/// Implements [`CircuitBuilder`] with [`PublicWire`] as the wire type. Here every operation's
+/// output is a private wire of the outer witness, so it takes no public slot; the generator still
+/// carries the value of an operation whose inputs the verifier knows, which is what lets the
+/// verifier evaluate a transparent or a public claim natively.
 ///
 /// `LayoutRef` is any pointer to a [`WitnessLayout`], chosen by the caller:
 /// - `&WitnessLayout<F>` — a zero-cost borrow, tied to the borrow's lifetime.
@@ -585,7 +520,6 @@ impl<F: Field> PublicWire<F> {
 /// Sharing an `Arc` gives that without cloning the layout, so the wrapper channel uses it.
 #[derive(Debug)]
 pub struct InstanceGenerator<F: Field, LayoutRef = Arc<WitnessLayout<F>>> {
-	derived_alloc: WireAllocator,
 	public: Vec<F>,
 	layout: LayoutRef,
 }
@@ -595,11 +529,7 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> InstanceGenerator<F,
 		let mut public = zeroed_vec(layout.public_size());
 		public[..layout.constants.len()].copy_from_slice(&layout.constants);
 
-		Self {
-			derived_alloc: WireAllocator::new(WireKind::Derived),
-			public,
-			layout,
-		}
+		Self { public, layout }
 	}
 
 	/// Writes a real inout value into its public slot.
@@ -608,15 +538,14 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> InstanceGenerator<F,
 		self.write_public(wire, value)
 	}
 
-	/// Records a precommit wire as private (value unknown to the verifier). Per the soundness
-	/// invariant a secret never feeds a derived value, so the missing value is inert.
+	/// Records a precommit wire as private (value unknown to the verifier): every wire computed
+	/// from it carries no value either.
 	pub fn placeholder_precommit(&mut self, wire: ConstraintWire) -> PublicWire<F> {
 		assert_eq!(wire.kind, WireKind::Precommit);
 		PublicWire(None)
 	}
 
-	/// Writes `value` to the wire's public slot if it has one (i.e. it is alive), then returns the
-	/// wire carrying its value. Wires with no slot (pruned intermediates) are computed inline only.
+	/// Writes `value` to the wire's public slot, then returns the wire carrying its value.
 	fn write_public(&mut self, wire: ConstraintWire, value: F) -> PublicWire<F> {
 		if let Some(index) = self.layout.get(&wire) {
 			debug_assert_eq!(index.segment, WitnessSegment::Public);
@@ -625,15 +554,15 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> InstanceGenerator<F,
 		PublicWire(Some(value))
 	}
 
-	/// The reconstructed public vector `[constants | inout | derived]` so far, of length
-	/// `1 << layout.log_public()`. Once every inout and alive-derived wire has been written, this
-	/// is the final public vector; reading it by reference (rather than consuming via
+	/// The reconstructed public vector `[constants | inout]` so far, of length
+	/// `1 << layout.log_public()`. Once every inout wire has been written, this is the final public
+	/// vector; reading it by reference (rather than consuming via
 	/// [`Self::build`]) lets callers keep the generator alive for wires that still reference it.
 	pub fn public(&self) -> &[F] {
 		&self.public
 	}
 
-	/// Returns the reconstructed public vector `[constants | inout | derived]`, of length
+	/// Returns the reconstructed public vector `[constants | inout]`, of length
 	/// `1 << layout.log_public()`, ready to pass to `Verifier::verify`.
 	pub fn build(self) -> Vec<F> {
 		self.public
@@ -657,23 +586,11 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 	}
 
 	fn add(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		match (lhs.0, rhs.0) {
-			(Some(lhs), Some(rhs)) => {
-				let wire = self.derived_alloc.alloc();
-				self.write_public(wire, lhs + rhs)
-			}
-			_ => PublicWire(None),
-		}
+		PublicWire(lhs.0.zip(rhs.0).map(|(lhs, rhs)| lhs + rhs))
 	}
 
 	fn mul(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire {
-		match (lhs.0, rhs.0) {
-			(Some(lhs), Some(rhs)) => {
-				let wire = self.derived_alloc.alloc();
-				self.write_public(wire, lhs * rhs)
-			}
-			_ => PublicWire(None),
-		}
+		PublicWire(lhs.0.zip(rhs.0).map(|(lhs, rhs)| lhs * rhs))
 	}
 
 	fn hint<H: Fn([F; IN]) -> [F; OUT], const IN: usize, const OUT: usize>(
@@ -681,14 +598,11 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		inputs: [Self::Wire; IN],
 		f: H,
 	) -> [Self::Wire; OUT] {
-		// Only invoke `f` when every input is public (its value is known); a non-derived hint would
-		// receive value-less inputs, so `f` is skipped to avoid panics on missing values.
+		// Only invoke `f` when every input's value is known; otherwise `f` would receive value-less
+		// inputs, so it is skipped to avoid panics on missing values.
 		if inputs.iter().all(|wire| wire.0.is_some()) {
 			let values = inputs.map(|wire| wire.0.expect("every input checked public above"));
-			f(values).map(|value| {
-				let wire = self.derived_alloc.alloc();
-				self.write_public(wire, value)
-			})
+			f(values).map(|value| PublicWire(Some(value)))
 		} else {
 			[PublicWire(None); OUT]
 		}
@@ -700,9 +614,7 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		out_len: usize,
 		f: H,
 	) -> Vec<Self::Wire> {
-		// Only invoke `f` when every input is public (its value is known); otherwise the outputs
-		// are private (value-less to the verifier) and allocate no derived wires, matching the
-		// other builders' private branch.
+		// Only invoke `f` when every input's value is known; otherwise the outputs carry no value.
 		if inputs.iter().all(|wire| wire.0.is_some()) {
 			let input_vals: Vec<F> = inputs
 				.iter()
@@ -716,10 +628,7 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 			);
 			outputs
 				.into_iter()
-				.map(|value| {
-					let wire = self.derived_alloc.alloc();
-					self.write_public(wire, value)
-				})
+				.map(|value| PublicWire(Some(value)))
 				.collect()
 		} else {
 			vec![PublicWire(None); out_len]
@@ -861,8 +770,8 @@ mod tests {
 		}
 	}
 
-	/// A circuit mixing derived wires (a derived mul, a derived hint, a derived add) with a private
-	/// wire (a mul against a precommit input). Used by the sync test below.
+	/// A circuit mixing operations over public inputs (a mul, a hint, an add; private wires under
+	/// every operation) with a mul against a precommit input. Used by the sync test below.
 	///
 	/// `expected` must equal `((a * b) * (a * b).invert_or_zero() + b) * s` (see
 	/// [`mixed_expected`]), so that the witness is satisfiable.
@@ -875,11 +784,11 @@ mod tests {
 	) {
 		use binius_field::arithmetic_traits::InvertOrZero;
 
-		let d = builder.mul(a, b); // derived (a, b public-derivable)
-		let [d_inv] = builder.hint([d], |[x]| [x.invert_or_zero()]); // derived hint
-		let one_check = builder.mul(d, d_inv); // derived (== 1 when d != 0)
-		let e = builder.add(one_check, b); // derived
-		let p = builder.mul(e, s); // private (s is precommit)
+		let d = builder.mul(a, b);
+		let [d_inv] = builder.hint([d], |[x]| [x.invert_or_zero()]);
+		let one_check = builder.mul(d, d_inv); // == 1 when d != 0
+		let e = builder.add(one_check, b);
+		let p = builder.mul(e, s);
 		builder.assert_eq(p, expected);
 	}
 
@@ -908,7 +817,7 @@ mod tests {
 		mixed_circuit(&mut cb, a, b, s, expected);
 		let (cs, layout) = compile(cb);
 
-		// Witness generation (prover side) fills the full witness including the derived publics.
+		// Witness generation (prover side) fills the full witness.
 		let mut wg = WitnessGenerator::new(&layout);
 		let a_w = wg.write_inout(a, a_val);
 		let b_w = wg.write_inout(b, b_val);
@@ -932,104 +841,11 @@ mod tests {
 	}
 
 	#[test]
-	fn test_derived_elision_no_private_wires() {
-		use crate::compiler::compile;
-
-		// A circuit that is a pure function of inout: x -> x^2 -> x^3, asserting x^3 == y.
-		let mut cb = ConstraintBuilder::new();
-		let x = cb.alloc_inout();
-		let y = cb.alloc_inout();
-		let x2 = cb.mul(x, x); // derived (intermediate, feeds only x3)
-		let x3 = cb.mul(x2, x); // derived (referenced by the assert)
-		cb.assert_eq(x3, y);
-		assert_eq!(x2.kind, WireKind::Derived);
-		assert_eq!(x3.kind, WireKind::Derived);
-		let (cs, layout) = compile(cb);
-
-		// No private wires or mul constraints from the chain; x2 is a pruned intermediate, so only
-		// x3 occupies a derived public slot.
-		assert_eq!(cs.n_private(), 0);
-		assert_eq!(layout.n_derived(), 1);
-
-		let x_val = B128::new(9);
-		let y_val = x_val * x_val * x_val;
-
-		let mut wg = WitnessGenerator::new(&layout);
-		let x_w = wg.write_inout(x, x_val);
-		let y_w = wg.write_inout(y, y_val);
-		let x2_w = wg.mul(x_w, x_w);
-		let x3_w = wg.mul(x2_w, x_w);
-		wg.assert_eq(x3_w, y_w);
-		let witness = wg.build().expect("witness generation should succeed");
-		cs.validate(&witness);
-	}
-
-	#[test]
-	fn test_derived_wire_in_constraint_maps_to_public() {
-		use crate::{compiler::compile, constraint_system::WitnessSegment};
-
-		// `e` is derived but consumed by a mul constraint that also references the private `p`.
-		let mut cb = ConstraintBuilder::new();
-		let a = cb.alloc_inout();
-		let b = cb.alloc_inout();
-		let s = cb.alloc_precommit();
-		let e = cb.add(a, b); // derived
-		let p = cb.mul(e, s); // private; mul constraint references derived `e`
-		cb.assert_zero(p);
-		assert_eq!(e.kind, WireKind::Derived);
-		let (cs, layout) = compile(cb);
-
-		// The derived wire resolves to a slot in the public segment.
-		let e_index = layout.get(&e).expect("alive derived wire must have a slot");
-		assert_eq!(e_index.segment, WitnessSegment::Public);
-
-		// Some surviving mul constraint references that public index.
-		let references_e = cs.mul_constraints().iter().any(|c| {
-			[&c.a, &c.b, &c.c]
-				.iter()
-				.any(|operand| operand.wires().contains(&e_index))
-		});
-		assert!(references_e, "derived wire's public index should appear in a mul constraint");
-
-		// And a consistent witness validates.
-		let a_val = B128::new(3);
-		let b_val = B128::new(5);
-		let s_val = B128::ZERO; // makes p = e * 0 = 0 so assert_zero(p) holds
-		let mut wg = WitnessGenerator::new(&layout);
-		let a_w = wg.write_inout(a, a_val);
-		let b_w = wg.write_inout(b, b_val);
-		let s_w = wg.write_precommit(s, s_val);
-		let e_w = wg.add(a_w, b_w);
-		let p_w = wg.mul(e_w, s_w);
-		wg.assert_zero(p_w);
-		let witness = wg.build().expect("witness generation should succeed");
-		cs.validate(&witness);
-	}
-
-	#[test]
-	fn test_pruned_derived_intermediate_has_no_slot() {
-		use crate::compiler::compile;
-
-		// x2 feeds only the derived x3; only x3 is referenced by a surviving constraint.
-		let mut cb = ConstraintBuilder::<B128>::new();
-		let x = cb.alloc_inout();
-		let y = cb.alloc_inout();
-		let x2 = cb.mul(x, x); // derived intermediate
-		let x3 = cb.mul(x2, x); // derived, referenced by assert
-		cb.assert_eq(x3, y);
-		let (_cs, layout) = compile(cb);
-
-		// The intermediate has no public slot; the alive one does.
-		assert!(layout.get(&x2).is_none(), "pruned derived intermediate must have no slot");
-		assert!(layout.get(&x3).is_some(), "referenced derived wire must have a slot");
-	}
-
-	#[test]
 	fn test_hint_varsize_syncs_with_witness() {
 		use crate::compiler::compile;
 
 		// From two public inouts `a`, `b`, a runtime-arity hint yields `[a + b, a * b]`; the first
-		// output (a derived wire) is asserted equal to an inout `expected`. The second output feeds
+		// output is asserted equal to an inout `expected`. The second output feeds
 		// nothing and is pruned. The instance generator must reproduce the witness public segment.
 		fn circuit<Builder: CircuitBuilder>(
 			builder: &mut Builder,

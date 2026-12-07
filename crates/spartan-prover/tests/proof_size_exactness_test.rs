@@ -8,6 +8,7 @@ use binius_iop::{
 	},
 	merkle_tree::BinaryMerkleTreeScheme,
 };
+use binius_iop_prover::prover_rand::ProverRand;
 use binius_ip::channel::IPVerifierChannel;
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, ConstraintBuilder, WitnessGenerator},
@@ -67,7 +68,7 @@ fn size_tracking_matches_real_proof_bytes() {
 		// The real path: the byte length of an honest proof.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover
-			.prove(&witness, &mut rng, &mut prover_transcript)
+			.prove(&witness, ProverRand::new([0; 32]), &mut prover_transcript)
 			.expect("prove failed");
 		let real_size = prover_transcript.finalize().len();
 

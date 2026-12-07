@@ -725,10 +725,12 @@ mod tests {
 
 		// Prover side.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let basefold_prover = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				StdRng::seed_from_u64(1),
+				&masks,
 				GlobalAllocator,
 			);
 		let mut merge_prover = MergeProverChannel::new(basefold_prover, &schedule, GlobalAllocator);

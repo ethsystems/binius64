@@ -20,25 +20,15 @@
 
 use std::{iter, slice};
 
-use binius_core::{
-	constraint_system::{ConstraintSystem, InoutSegment},
-	word::Word,
-};
-use binius_field::{ExtensionField, FieldOps, Rijndael8b as B8};
+use binius_core::constraint_system::ConstraintSystem;
+use binius_field::FieldOps;
 use binius_iop::channel::IOPVerifierChannel;
-use binius_ip::{
-	channel::WordIPVerifierChannel,
-	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
-};
-use binius_math::{
-	BinarySubspace,
-	multilinear::{eq::eq_ind_zero, evaluate::evaluate_inplace_scalars},
-};
+use binius_math::multilinear::eq::eq_ind_zero;
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
 use crate::{
 	Error,
-	config::{B1, B128, LOG_WORDS_PER_ELEM},
+	config::B128,
 	protocols::{
 		binmul::{BinMulOutput, verify as verify_binmul_reduction},
 		bitand::AndCheckOutput,
@@ -46,7 +36,6 @@ use crate::{
 		rerand::RerandOutput,
 		zero,
 	},
-	ring_switch::{self, RingSwitchVerifyOutput, eval_rs_eq},
 	verify_bitand_reduction,
 };
 
@@ -127,8 +116,8 @@ pub struct ReductionOutput<F> {
 	///
 	/// It has [`log_constraint_point`] coordinates.
 	pub r_x: Vec<F>,
-	/// The univariate challenge folding the bit axis, shared by every operation.
-	pub z_challenge: F,
+	/// The bit-index point folding the bit axis by `eq(r_i, ·)`, shared by every operation.
+	pub r_i: Vec<F>,
 	/// One evaluation per operand column, the four operations' runs in [`OPERATION_ARITIES`]
 	/// order.
 	pub operand_claims: Vec<F>,
@@ -142,8 +131,8 @@ pub struct ReductionOutput<F> {
 /// IntMul -> BinMul -> BitAnd -> Zero
 /// ```
 ///
-/// The caller then runs the shift reduction on the operand claims, reads the public segment's
-/// evaluation with [`verify_public_eval`], and closes the shift with
+/// The caller then runs the shift reduction on the operand claims, evaluates the public segment
+/// with `WordIPVerifierChannel::eval_public_words`, and closes the shift with
 /// [`shift::check_eval`](crate::protocols::shift::check_eval).
 ///
 /// # Arguments
@@ -159,8 +148,9 @@ pub struct ReductionOutput<F> {
 /// # Soundness
 ///
 /// IntMul and BinMul must run *before* BitAnd.
-/// BitAnd draws the univariate challenge that collapses their per-bit operand evaluations.
-/// Committing those evaluations first stops a prover choosing them as a function of it.
+/// BitAnd draws the bit point `r_I` whose `eq(r_I, ·)` weights collapse their per-bit operand
+/// evaluations. Committing those evaluations first stops a prover choosing them as a function of
+/// it.
 ///
 /// Do not reorder these, and keep the same order in the prover.
 pub fn reduce_constraints<Channel>(
@@ -172,11 +162,6 @@ where
 	Channel: IOPVerifierChannel<B128>,
 	Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
 {
-	// The AND-check's univariate-skip domain spans one dimension above the 64-bit word.
-	let andcheck_domain = BinarySubspace::<B8>::default()
-		.isomorphic::<B128>()
-		.reduce_dim(Word::LOG_BITS + 1);
-
 	// The multiplication columns span every instance's constraints.
 	// So each check runs over `log_instances` more row variables than one instance has.
 	let intmul_output = match cs.log_imul_constraints() {
@@ -222,7 +207,7 @@ where
 	// padding row, so `None` is zero constraint variables.
 	let log_n_and = cs.log_and_constraints().unwrap_or(0);
 	let AndCheckOutput {
-		z_challenge,
+		r_i,
 		rerand: RerandOutput {
 			eval_point,
 			bitand_evals,
@@ -236,7 +221,7 @@ where
 			n_constraints = cs.n_and_constraints()
 		)
 		.entered();
-		verify_bitand_reduction(log_instances + log_n_and, &andcheck_domain, &operands, channel)?
+		verify_bitand_reduction(log_instances + log_n_and, &operands, channel)?
 	};
 
 	// The sumcheck's point is `r_rho || r_x_star`: the instance index low, the constraint index
@@ -282,97 +267,9 @@ where
 	Ok(ReductionOutput {
 		r_rho: r_rho.to_vec(),
 		r_x,
-		z_challenge,
+		r_i,
 		operand_claims,
 	})
-}
-
-/// Reads the public segment's evaluation and reduces it onto the segment's packed form.
-///
-/// The shift closes over the public segment as a bit matrix: its multilinear is claimed at `r_j`
-/// over the bit within a word and the low coordinates of `r_y` over the word index. Evaluating
-/// that here would cost the verifier the bits of every public word. So the prover states the
-/// evaluation instead, and it is reduced in two steps:
-///
-/// 1. a ring-switch onto the packed segment — two words to a field element — leaving the claim
-///    `sum_x P(x) A(x)` against the ring-switching indicator;
-/// 2. a sumcheck over the packed segment's own variables, leaving one evaluation of each factor.
-///
-/// Nothing here is committed, so the verifier finishes on its own, with field arithmetic and no
-/// word bits: it evaluates the packed segment's multilinear from the words it holds, and the
-/// indicator from its succinct formula.
-///
-/// The reduction stands on its own, sharing nothing with the trace's: that one ends in a committed
-/// opening, this one in two evaluations the verifier computes from values it already has.
-///
-/// # Returns
-///
-/// The public segment over the shift's whole index space, which is what
-/// [`shift::check_eval`](crate::protocols::shift::check_eval) reconstructs the trace evaluation
-/// from: the claim scaled by the eq-zero factors of the word-index coordinates above the segment's
-/// span.
-///
-/// # Preconditions
-///
-/// * `r_y` must have at least as many coordinates as the packed segment spans words
-///
-/// # Errors
-///
-/// Returns an error if the ring-switch, the sumcheck, or its final check against the public words
-/// fails.
-pub fn verify_public_eval<Channel>(
-	cs: &ConstraintSystem,
-	inout: InoutSegment,
-	public: &[Channel::Word],
-	r_j: &[Channel::Elem],
-	r_y: &[Channel::Elem],
-	channel: &mut Channel,
-) -> Result<Channel::Elem, Error>
-where
-	Channel: WordIPVerifierChannel<B128>,
-	Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
-{
-	// The claim is over the packed segment, so it spans whole field elements: a segment shorter
-	// than one still spans one, reading the words past its end as zero.
-	let log_public_elems = cs
-		.log_public_words(inout)
-		.saturating_sub(LOG_WORDS_PER_ELEM);
-	let log_packed_words = log_public_elems + LOG_WORDS_PER_ELEM;
-
-	// The claimed evaluation's point: the bit within a word, then the words the segment spans.
-	let eval_point = [r_j, &r_y[..log_packed_words]].concat();
-
-	let public_eval = channel.recv_one()?;
-	let RingSwitchVerifyOutput {
-		eq_r_double_prime,
-		sumcheck_claim,
-	} = ring_switch::verify(public_eval.clone(), &eval_point, channel)?;
-
-	// Reduce the ring-switched claim to one evaluation of each factor.
-	let SumcheckOutput {
-		eval,
-		challenges: mut r_public,
-	} = verify_sumcheck(log_public_elems, 2, sumcheck_claim, channel)?;
-	r_public.reverse();
-
-	// Close it out against the two factors, both of which the verifier computes: the packed
-	// segment's multilinear, over the words it already holds, and the ring-switching indicator.
-	let log_packing = <B128 as ExtensionField<B1>>::LOG_DEGREE;
-	let packed_public = channel
-		.pack_words(public)
-		.into_iter()
-		// The words past the segment's end read as zero, so the elements past its packed length do
-		// too, up to the power-of-two span the sumcheck ran over.
-		.chain(iter::repeat_with(Channel::Elem::zero))
-		.take(1 << log_public_elems)
-		.collect::<Vec<_>>();
-	let packed_eval = evaluate_inplace_scalars(packed_public, &r_public);
-	let rs_eq_eval = eval_rs_eq(&eval_point[log_packing..], &r_public, &eq_r_double_prime);
-	channel.assert_zero(packed_eval * rs_eq_eval - eval)?;
-
-	// Extend the claim from the segment's own span to the shift's whole word-index space. Every
-	// word above the segment is zero, so each extra coordinate contributes its eq-zero factor.
-	Ok(eq_ind_zero(&r_y[log_packed_words..]) * public_eval)
 }
 
 /// An operation's operand evaluations scaled by its padding factor, or zeros when it is absent.

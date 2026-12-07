@@ -87,4 +87,20 @@ pub trait IOPProverChannel<P: PackedField, A: Allocator>: IPProverChannel<P::Sca
 		transparent: StructuredBuffer<P, A::Vec<P>>,
 		claim: P::Scalar,
 	);
+
+	/// Sends `target` in the clear and queues `<oracle_poly, transparent> = target`: the prover
+	/// side of `IOPVerifierChannel::verify_oracle_relation_scaled`.
+	///
+	/// # Preconditions
+	///
+	/// * As [`Self::prove_oracle_relation`].
+	fn prove_oracle_relation_scaled(
+		&mut self,
+		oracle: Self::Oracle,
+		transparent: StructuredBuffer<P, A::Vec<P>>,
+		target: P::Scalar,
+	) {
+		self.send_public_claim(target);
+		self.prove_oracle_relation(oracle, transparent, target);
+	}
 }

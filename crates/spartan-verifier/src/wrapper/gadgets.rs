@@ -3,7 +3,7 @@
 //! Circuit gadgets — functions generic over [`CircuitBuilder`] that take input wires and return
 //! output wires.
 
-use binius_field::{ExtensionField, Field};
+use binius_field::{BinaryField, BinaryField1b as B1, ExtensionField, Field};
 use binius_spartan_frontend::circuit_builder::CircuitBuilder;
 
 /// Transpose the subfield decomposition of extension field elements.
@@ -91,6 +91,27 @@ where
 	(0..degree)
 		.map(|j| basis_linear_combination::<_, FSub>(builder, coeffs.iter().map(|row| row[j])))
 		.collect::<Vec<_>>()
+}
+
+/// The bits of `packed`, constrained: each hinted bit `b` satisfies `b * b = b`, and
+/// `sum_k b_k * basis(k) = packed`. Bit `k` is the coefficient of `basis(k)`.
+pub fn unpack_bits<B: CircuitBuilder>(builder: &mut B, packed: B::Wire) -> Vec<B::Wire>
+where
+	B::Field: BinaryField,
+{
+	let n_bits = B::Field::N_BITS;
+	let bits = builder.hint_varsize(&[packed], n_bits, |vals| {
+		(0..n_bits)
+			.map(|k| B::Field::from(<B::Field as ExtensionField<B1>>::get_base(&vals[0], k)))
+			.collect()
+	});
+	for &bit in &bits {
+		let square = builder.mul(bit, bit);
+		builder.assert_eq(square, bit);
+	}
+	let recomposed = basis_linear_combination::<_, B1>(builder, bits.iter().copied());
+	builder.assert_eq(recomposed, packed);
+	bits
 }
 
 /// Compute the linear combination `sum_i scalars[i] * basis(i)` where `basis(i)` are the

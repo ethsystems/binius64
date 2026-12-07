@@ -9,9 +9,7 @@ use binius_field::{BinaryField, Field, field::FieldOps};
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
 use binius_math::multilinear::eq::eq_ind;
 
-use crate::channel::{
-	Error, IOPVerifierChannel, OracleSchedule, OracleSpec, TransparentEvalFn, merged_log_msg_len,
-};
+use crate::channel::{Error, IOPVerifierChannel, OracleSchedule, OracleSpec, TransparentEvalFn};
 
 /// A handle to an oracle received through the merging decorator.
 #[derive(Debug, Clone, Copy)]
@@ -43,7 +41,7 @@ pub struct Placement {
 pub fn place_oracles(schedule: &OracleSchedule) -> Vec<Placement> {
 	let mut placements = Vec::with_capacity(schedule.specs().len());
 	for (round, specs) in schedule.rounds().enumerate() {
-		let combined_log_len = merged_log_msg_len(specs.iter().map(|spec| spec.log_msg_len));
+		let combined_log_len = schedule.round_log_msg_len(round);
 
 		let mut order: Vec<usize> = (0..specs.len()).collect();
 		order.sort_by_key(|&k| Reverse(specs[k].log_msg_len));

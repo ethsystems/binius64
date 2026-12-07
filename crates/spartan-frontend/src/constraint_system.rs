@@ -9,41 +9,29 @@ use std::{
 };
 
 use binius_field::Field;
-use binius_utils::checked_arithmetics::log2_ceil_usize;
+use binius_utils::{
+	checked_arithmetics::log2_ceil_usize,
+	zk_fill::{fill_positions, nth_free},
+};
 use smallvec::{SmallVec, smallvec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WireKind {
 	Constant,
 	InOut,
-	/// A wire whose value is a pure function of public-derivable inputs (constants, inout, and
-	/// other derived wires). Derived wires live in the public segment and emit no constraint; the
-	/// verifier recomputes them itself via the `InstanceGenerator`.
-	Derived,
 	Precommit,
 	Private,
 }
 
 impl WireKind {
-	/// The witness segment a wire of this kind lives in: constants, inout, and derived wires occupy
-	/// the public segment; precommit and private wires occupy their own segments.
+	/// The witness segment a wire of this kind lives in: constants and inout wires occupy the
+	/// public segment; precommit and private wires occupy their own segments.
 	pub const fn segment(self) -> WitnessSegment {
 		match self {
-			WireKind::Constant | WireKind::InOut | WireKind::Derived => WitnessSegment::Public,
+			WireKind::Constant | WireKind::InOut => WitnessSegment::Public,
 			WireKind::Precommit => WitnessSegment::Precommit,
 			WireKind::Private => WitnessSegment::Private,
 		}
-	}
-
-	/// Returns whether this wire kind lives in the public segment: its value is determined once the
-	/// public inputs (constants and inout) are known, so the verifier can recompute it without any
-	/// secret data.
-	///
-	/// Shared by all `CircuitBuilder` implementations so they make identical derived-vs-private
-	/// decisions. The output of a binary op (or hint) is [`WireKind::Derived`] iff every input is
-	/// public, and [`WireKind::Private`] otherwise.
-	pub fn is_public(self) -> bool {
-		self.segment() == WitnessSegment::Public
 	}
 }
 
@@ -350,13 +338,14 @@ impl<F: Field> ConstraintSystem<F> {
 	}
 }
 
-/// Random padding appended to a committed segment.
+/// Random blinding of a committed segment.
 ///
-/// The padding is what keeps the segment's openings independent of its real wires.
+/// The blinding is what keeps the segment's openings independent of its real wires.
 /// Every committed segment carries the same amount, so each is padded on its own.
 #[derive(Debug, Clone, Copy)]
 pub struct BlindingInfo {
-	/// The number of random dummy wires appended after the segment's real wires.
+	/// The number of uniform fill wires `F_j`, at the segment positions `rev_n(j)` (local novel
+	/// indices `0..n_dummy_wires`), which no constraint references.
 	pub n_dummy_wires: usize,
 	/// The number of random dummy multiplication constraints that must be added.
 	pub n_dummy_constraints: usize,
@@ -401,20 +390,67 @@ impl BlindingInfo {
 			n_dummy_constraints: N_DUMMY_CONSTRAINTS,
 		}
 	}
+
+	/// Where a segment of `n_circuit_wires` circuit wires puts its wires and its blinding.
+	pub fn segment_layout(&self, n_circuit_wires: usize) -> SegmentLayout {
+		let n_logical = n_circuit_wires + 3 * self.n_dummy_constraints;
+		let log_len = log2_ceil_usize(n_logical + self.n_dummy_wires);
+		let fill = fill_positions(log_len, self.n_dummy_wires);
+		let mut fill_sorted = fill.clone();
+		fill_sorted.sort_unstable();
+		SegmentLayout {
+			log_len,
+			n_circuit_wires,
+			fill,
+			fill_sorted,
+		}
+	}
+}
+
+/// The physical layout of a committed segment of `2^log_len` entries: the fill at
+/// `rev_log_len(j)`, and the logical wires (the circuit wires, then three per dummy constraint) at
+/// the other positions in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentLayout {
+	log_len: usize,
+	n_circuit_wires: usize,
+	fill: Vec<usize>,
+	fill_sorted: Vec<usize>,
+}
+
+impl SegmentLayout {
+	pub const fn log_len(&self) -> usize {
+		self.log_len
+	}
+
+	/// The fill positions, in fill-element order `j`.
+	pub fn fill_positions(&self) -> &[usize] {
+		&self.fill
+	}
+
+	/// The position of logical wire `logical`.
+	pub fn position(&self, logical: u32) -> u32 {
+		nth_free(&self.fill_sorted, logical as usize) as u32
+	}
+
+	/// The position of wire `wire` (0, 1, 2 for `a`, `b`, `a * b`) of dummy constraint `k`.
+	pub fn dummy_position(&self, k: usize, wire: usize) -> u32 {
+		self.position((self.n_circuit_wires + 3 * k + wire) as u32)
+	}
 }
 
 #[derive(Debug, Clone)]
 pub struct WitnessLayout<F: Field> {
 	pub(crate) constants: Vec<F>,
 	n_inout: u32,
-	n_derived: u32,
 	n_precommit: u32,
 	n_private: u32,
 	log_public: u32,
 	log_precommit: u32,
 	log_private: u32,
-	derived_index_map: HashMap<u32, u32>,
 	private_index_map: HashMap<u32, u32>,
+	/// The physical layouts of the committed segments, once [`Self::with_blinding`] sets them.
+	blinding: Option<(SegmentLayout, SegmentLayout)>,
 }
 
 impl<F: Field> WitnessLayout<F> {
@@ -422,25 +458,12 @@ impl<F: Field> WitnessLayout<F> {
 		constants: Vec<F>,
 		n_inout: u32,
 		n_precommit: u32,
-		derived_alive: &[bool],
 		private_alive: &[bool],
 	) -> Self {
 		let n_constants = constants.len() as u32;
 		let log_precommit = log2_ceil_usize(n_precommit as usize) as u32;
 
-		// Derived wires occupy the public segment after constants and inout. Only derived wires
-		// referenced by a surviving constraint need a slot; intermediates that feed only other
-		// derived wires are computed inline by the generators and get no slot.
-		let derived_index_map = derived_alive
-			.iter()
-			.enumerate()
-			.filter(|(_, alive)| **alive)
-			.enumerate()
-			.map(|(new_idx, (id, _))| (id as u32, new_idx as u32))
-			.collect::<HashMap<_, _>>();
-
-		let n_derived = derived_index_map.len() as u32;
-		let n_public = n_constants + n_inout + n_derived;
+		let n_public = n_constants + n_inout;
 		let log_public = log2_ceil_usize(n_public as usize) as u32;
 
 		let private_index_map = private_alive
@@ -457,35 +480,26 @@ impl<F: Field> WitnessLayout<F> {
 		Self {
 			constants,
 			n_inout,
-			n_derived,
 			n_precommit,
 			n_private,
 			log_public,
 			log_precommit,
 			log_private,
-			derived_index_map,
 			private_index_map,
+			blinding: None,
 		}
 	}
 
+	/// Lays both committed segments out with their blinding: every precommit and private wire
+	/// then resolves to its physical position. The verifier crate's padded constraint system uses
+	/// the same [`BlindingInfo::segment_layout`].
 	pub fn with_blinding(self, info: BlindingInfo) -> Self {
-		// Both committed segments carry the same blinding:
-		//
-		//     dummy wires                   -> mask the codeword symbols FRI opens
-		//     3 wires per dummy constraint  -> mask the evaluations sent in the clear
-		//
-		// Keep this in sync with the padded constraint system in the verifier crate.
-		let blinding_size = info.n_dummy_wires + 3 * info.n_dummy_constraints;
-
-		let total_precommit = self.n_precommit as usize + blinding_size;
-		let log_precommit = log2_ceil_usize(total_precommit) as u32;
-
-		let total_private = self.n_private as usize + blinding_size;
-		let log_private = log2_ceil_usize(total_private) as u32;
-
+		let precommit = info.segment_layout(self.n_precommit as usize);
+		let private = info.segment_layout(self.n_private as usize);
 		Self {
-			log_precommit,
-			log_private,
+			log_precommit: precommit.log_len() as u32,
+			log_private: private.log_len() as u32,
+			blinding: Some((precommit, private)),
 			..self
 		}
 	}
@@ -508,10 +522,6 @@ impl<F: Field> WitnessLayout<F> {
 
 	pub const fn n_inout(&self) -> usize {
 		self.n_inout as usize
-	}
-
-	pub const fn n_derived(&self) -> usize {
-		self.n_derived as usize
 	}
 
 	pub const fn n_precommit(&self) -> usize {
@@ -544,17 +554,21 @@ impl<F: Field> WitnessLayout<F> {
 				assert!(wire.id < self.n_inout);
 				Some(WitnessIndex::public(self.constants.len() as u32 + wire.id))
 			}
-			WireKind::Derived => self.derived_index_map.get(&wire.id).map(|&derived_idx| {
-				WitnessIndex::public(self.constants.len() as u32 + self.n_inout + derived_idx)
-			}),
 			WireKind::Precommit => {
 				assert!(wire.id < self.n_precommit);
-				Some(WitnessIndex::precommit(wire.id))
+				let index = match &self.blinding {
+					Some((precommit, _)) => precommit.position(wire.id),
+					None => wire.id,
+				};
+				Some(WitnessIndex::precommit(index))
 			}
-			WireKind::Private => self
-				.private_index_map
-				.get(&wire.id)
-				.map(|&id| WitnessIndex::private(id)),
+			WireKind::Private => self.private_index_map.get(&wire.id).map(|&id| {
+				let index = match &self.blinding {
+					Some((_, private)) => private.position(id),
+					None => id,
+				};
+				WitnessIndex::private(index)
+			}),
 		}
 	}
 }

@@ -175,15 +175,14 @@ mod test {
 			32,
 		);
 
-		// Encode the interleaved (witness ‖ mask), generating the mask internally, and commit the
-		// codeword over the Merkle channel.
-		let mut commit_rng = StdRng::seed_from_u64(7);
+		// Encode the interleaved (witness ‖ mask) with a test mask, and commit the codeword over
+		// the Merkle channel.
 		let MaskedCodeword { codeword, mask } = fri::encode_masked(
 			&fri_params,
 			0,
 			&ntt,
 			witness.as_view(),
-			&mut commit_rng,
+			|position| F::random(StdRng::seed_from_u64(position)),
 			&GlobalAllocator,
 		);
 

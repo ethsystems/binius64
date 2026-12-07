@@ -14,9 +14,7 @@ use binius_iop::{
 	merkle_tree::{BinaryMerkleTreeScheme, MerkleTreeScheme},
 };
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
-use binius_transcript::{
-	Error as TranscriptError, MAX_GRINDING_BITS, VerifierTranscript, fiat_shamir::Challenger,
-};
+use binius_transcript::{Error as TranscriptError, VerifierTranscript, fiat_shamir::Challenger};
 use binius_utils::{DeserializeBytes, FixedSizeSerializeBytes};
 use digest::Output;
 
@@ -193,7 +191,7 @@ where
 		if bits == 0 {
 			return Ok(());
 		}
-		assert!(bits <= MAX_GRINDING_BITS); // precondition
+		assert!(bits <= 32); // precondition: the circuit samples four bytes
 
 		// Read as a message, so the native challenger observes the bytes the prover fed it.
 		let nonce: u64 = self.transcript.borrow_mut().message().read()?;

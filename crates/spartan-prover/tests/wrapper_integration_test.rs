@@ -17,6 +17,7 @@ use binius_iop::{
 };
 use binius_iop_prover::{
 	basefold::compiler::BaseFoldProverCompiler, channel::merge::MergeProverChannel,
+	prover_rand::ProverRand,
 };
 use binius_ip::channel::IPVerifierChannel;
 use binius_ip_prover::channel::IPProverChannel;
@@ -141,6 +142,7 @@ fn test_zk_wrapped_prove_verify() {
 	let mut rng = StdRng::seed_from_u64(0);
 	let x_val = B128::random(&mut rng);
 	let y_val = x_val.pow([7]);
+	let rand = ProverRand::new([0; 32]);
 
 	let mut witness_gen = WitnessGenerator::new(&inner_layout);
 	let x_assigned = witness_gen.write_inout(x_wire, x_val);
@@ -158,10 +160,11 @@ fn test_zk_wrapped_prove_verify() {
 	// Observe inner public input on the transcript (Fiat-Shamir).
 	prover_transcript.observe().write_slice(&public);
 
+	let masks = |oracle, position| rand.pcs_mask(oracle, position);
 	let basefold_channel = zk_basefold_prover
 		.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 			&mut prover_transcript,
-			&mut rng,
+			&masks,
 			GlobalAllocator,
 		);
 	let mut wrapped_prover_channel = ZKWrappedProverChannel::new(
@@ -169,7 +172,7 @@ fn test_zk_wrapped_prove_verify() {
 		&outer_iop_prover,
 		Arc::clone(&outer_layout),
 		&GlobalAllocator,
-		&mut rng,
+		&rand,
 		{
 			let inner_iop_verifier = &inner_iop_verifier;
 			let public = &public;
@@ -189,7 +192,7 @@ fn test_zk_wrapped_prove_verify() {
 	// Commit the inner precommit oracle on the wrapped channel, then run the inner proof.
 	let inner_precommit_oracle = inner_iop_prover.commit_precommit::<OptimalPackedB128, _, _>(
 		&inner_witness,
-		&mut rng,
+		&rand,
 		&mut wrapped_prover_channel,
 		&GlobalAllocator,
 	);
@@ -197,16 +200,17 @@ fn test_zk_wrapped_prove_verify() {
 		.prove::<OptimalPackedB128, _, _>(
 			&inner_witness,
 			inner_precommit_oracle,
-			&mut rng,
+			&rand,
 			&mut wrapped_prover_channel,
 			&GlobalAllocator,
 		)
 		.expect("inner prove failed");
 
-	// Finish runs the outer proof.
+	// Finish runs the outer proof; then the combined opening.
 	wrapped_prover_channel
-		.finish(rng)
-		.expect("outer prove failed");
+		.finish()
+		.expect("outer prove failed")
+		.finish();
 
 	// === Step 8: Verify with ZKWrappedVerifierChannel ===
 	let mut verifier_transcript = prover_transcript.into_verifier();
@@ -234,8 +238,9 @@ fn test_zk_wrapped_prove_verify() {
 		.verify(inner_precommit_oracle, &inner_public_elems, &mut wrapped_verifier_channel)
 		.expect("inner IOP verify failed");
 
-	// Finish verifies the outer proof.
+	// Finish verifies the outer proof, then the combined opening.
 	wrapped_verifier_channel
-		.finish()
-		.expect("outer IOP verify failed");
+		.finish(|channel| channel.finish())
+		.expect("outer IOP verify failed")
+		.expect("opening failed");
 }

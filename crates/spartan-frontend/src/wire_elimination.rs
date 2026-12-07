@@ -249,9 +249,7 @@ mod tests {
 
 	#[test]
 	fn test_wire_elimination_fibonacci() {
-		// Build constraint system for fibonacci(20). Inputs are precommit (secret) wires so the
-		// mul chain stays private and exercises wire elimination — all-public inputs would instead
-		// be elided into derived wires, leaving nothing to eliminate.
+		// Build constraint system for fibonacci(20) over precommit (secret) inputs.
 		let mut constraint_builder = ConstraintBuilder::new();
 		let x0 = constraint_builder.alloc_precommit();
 		let x1 = constraint_builder.alloc_precommit();
@@ -304,8 +302,7 @@ mod tests {
 
 		let mut constraint_builder = ConstraintBuilder::new();
 
-		// Create 8 input wires and 1 sum wire. Precommit (secret) inputs keep the add chain private
-		// so wire elimination has something to optimize (all-public inputs become derived wires).
+		// Create 8 precommit (secret) input wires and 1 sum wire.
 		let inputs: Vec<_> = (0..8)
 			.map(|_| constraint_builder.alloc_precommit())
 			.collect();
@@ -368,9 +365,7 @@ mod tests {
 
 		let mut constraint_builder = ConstraintBuilder::new();
 
-		// Create 40 input wires and 1 output wire. Precommit (secret) inputs keep the add/mul chain
-		// private so wire elimination operates on it; all-public inputs would be elided to derived
-		// wires with no constraints to optimize.
+		// Create 40 precommit (secret) input wires and 1 output wire.
 		let inputs: Vec<_> = (0..40)
 			.map(|_| constraint_builder.alloc_precommit())
 			.collect();
@@ -498,8 +493,7 @@ mod tests {
 
 		let mut constraint_builder = ConstraintBuilder::new();
 
-		// Create 9 input wires. Precommit (secret) inputs keep the grouped adds and the mul private
-		// so wire elimination runs (all-public inputs would be elided to derived wires).
+		// Create 9 precommit (secret) input wires.
 		let inputs: Vec<_> = (0..9)
 			.map(|_| constraint_builder.alloc_precommit())
 			.collect();

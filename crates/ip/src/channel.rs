@@ -19,10 +19,14 @@
 //! [`WordIPVerifierChannel`] extends it for protocols that also carry 64-bit words, such as a
 //! constraint system's public inputs or a code proximity test's query indices.
 
-use std::{iter::repeat_with, ops::Shr};
+use std::{
+	iter::{self, repeat_with},
+	ops::Shr,
+};
 
 use binius_core::word::Word;
 use binius_field::{BinaryField, Field, field::FieldOps};
+use binius_math::multilinear::eq::{eq_ind_partial_eval_scalars, eq_ind_zero};
 use binius_transcript::{
 	VerifierTranscript,
 	fiat_shamir::{CanSample, CanSampleBits, Challenger},
@@ -174,6 +178,47 @@ pub trait WordIPVerifierChannel<F: Field>: IPVerifierChannel<F> {
 	/// channel over concrete values computes the elements, and a circuit-building one emits the
 	/// gates that assemble them.
 	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem>;
+
+	/// Evaluates the public segment `constants ‖ inout` at the shift reduction's point, with no
+	/// prover message.
+	///
+	/// The segment is the bit matrix of its words, zero-padded to `2^λ` words with
+	/// `λ = max(⌈log2(n_public)⌉, 1)`: the result is
+	/// `eq(0, r_y[λ..]) · Σ_y eq(r_y[..λ], y) · Σ_j eq(r_j, j) · bit_j(word_y)`.
+	///
+	/// A channel that builds the wrapper circuit introduces the inout words here, as
+	/// `⌈n_inout / 2⌉` packed inout wires, and computes the sum in the circuit.
+	///
+	/// ## Preconditions
+	///
+	/// * `r_j` has `Word::LOG_BITS` coordinates and `r_y` at least `λ`.
+	fn eval_public_words(
+		&mut self,
+		constants: &[Word],
+		inout: &[Self::Word],
+		r_j: &[Self::Elem],
+		r_y: &[Self::Elem],
+	) -> Self::Elem {
+		let words = constants
+			.iter()
+			.map(|&word| Self::Word::from(word))
+			.chain(inout.iter().cloned())
+			.collect::<Vec<_>>();
+		let log_words = public_eval_log_words(words.len());
+		let r_j_tensor = eq_ind_partial_eval_scalars(r_j);
+		let r_y_tensor = eq_ind_partial_eval_scalars(&r_y[..log_words]);
+		let sum = iter::zip(&words, r_y_tensor)
+			.map(|(word, weight)| weight * self.subset_sum(&r_j_tensor, word))
+			.sum::<Self::Elem>();
+		eq_ind_zero(&r_y[log_words..]) * sum
+	}
+}
+
+/// `λ = max(⌈log2(n_public)⌉, 1)`: the word-index coordinates the public segment spans in
+/// [`WordIPVerifierChannel::eval_public_words`].
+pub const fn public_eval_log_words(n_public: usize) -> usize {
+	let log = n_public.next_power_of_two().ilog2() as usize;
+	if log > 1 { log } else { 1 }
 }
 
 /// The number of elements [`WordIPVerifierChannel::pack_words`] returns for `n_words` words.

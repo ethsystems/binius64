@@ -1,8 +1,6 @@
 // Copyright 2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
-use std::iter;
-
 use binius_core::word::Word;
 use binius_field::{BinaryField, field::FieldOps};
 use itertools::iterate;
@@ -67,34 +65,36 @@ pub struct Phase3Output<F> {
 	pub gpow_c_hi_eval: F,
 }
 
-/// The log2 of the number of limbs each exponent word is split into for the Phase 4/5 fixed-base
-/// lookup.
-pub const LOG_N_LIMBS: usize = 2;
+/// The log2 of the number of limbs each exponent word is split into for the Phase 4S fixed-base
+/// product trees. Tail-S (spec §4.5.5) makes every bit its own limb.
+pub const LOG_N_LIMBS: usize = Word::LOG_BITS;
 
 /// The number of exponent limbs per word.
 pub const N_LIMBS: usize = 1 << LOG_N_LIMBS;
 
-/// The bit width of one exponent limb; the lookup table has `2^LIMB_BITS` rows.
+/// The bit width of one exponent limb.
 pub const LIMB_BITS: usize = 1 << (Word::LOG_BITS - LOG_N_LIMBS);
 
-/// The number of looked-up limb columns: one per limb of $\widetilde{a}$,
-/// $\widetilde{c}_{\textsf{lo}}$, and $\widetilde{c}_{\textsf{hi}}$.
-pub const N_LIMB_COLUMNS: usize = 3 * N_LIMBS;
-
-/// Output of Phase 4: the three constant-base GKR product trees reduced to per-limb evaluation
-/// claims.
-///
-/// Each tree's leaf layer is the concatenation of its `N_LIMBS` limb columns; Phase 4 reduces the
-/// three roots to one evaluation claim per limb column at the shared content point `eval_point`.
+/// Output of Phase 4S: the three fixed-base GKR product trees reduced to one claim on their
+/// stacked bit leaves.
 pub struct Phase4Output<F> {
-	/// The shared content point at which the limb columns are claimed.
+	/// The tree-selector point `s'`, after the selector rounds.
+	pub selector: Vec<F>,
+	/// The content point `r_3`.
 	pub eval_point: Vec<F>,
-	/// The `N_LIMBS` per-limb evaluations of the $\widetilde{a}$ tree leaf columns.
-	pub a_limb_evals: Vec<F>,
-	/// The `N_LIMBS` per-limb evaluations of the $\widetilde{c}_{\textsf{lo}}$ tree leaf columns.
-	pub c_lo_limb_evals: Vec<F>,
-	/// The `N_LIMBS` per-limb evaluations of the $\widetilde{c}_{\textsf{hi}}$ tree leaf columns.
-	pub c_hi_limb_evals: Vec<F>,
+	/// The bit point `ρ`.
+	pub rho: Vec<F>,
+	/// The stacked leaves' evaluation `L*` at `(s', r_3, ρ)`.
+	pub leaf_eval: F,
+}
+
+/// The fixed-base leaf powers `h_t^(2^i)`, `i < 64`, of tree `t` in `[a, c_lo, c_hi]` order:
+/// `h_a = h_lo = g` and `h_hi = g^(2^64)`, `g` the multiplicative generator.
+pub fn fixed_base_powers<F: BinaryField>(tree: usize) -> impl Iterator<Item = F> {
+	let skip = if tree == 2 { Word::BITS } else { 0 };
+	iterate(F::MULTIPLICATIVE_GENERATOR, |g| g.square())
+		.skip(skip)
+		.take(Word::BITS)
 }
 
 /// Compute the inverse Frobenius endomorphism $\varphi^{-i}(x)$.
@@ -174,57 +174,4 @@ where
 		twisted_eval_points,
 		twisted_evals,
 	}
-}
-
-/// The Frobenius twist amounts (numbers of squarings) mapping each looked-up limb column onto the
-/// shared generator table, ordered `[a limbs, c_lo limbs, c_hi limbs]`.
-///
-/// Limb $l$ of $\widetilde{a}$ and $\widetilde{c}_{\textsf{lo}}$ has base $g^{2^{wl}}$ (where $w$
-/// is the limb bit width); limb $l$ of $\widetilde{c}_{\textsf{hi}}$ has base
-/// $g^{2^{w(\textsf{N\_LIMBS} + l)}}$ because the $\widetilde{c}_{\textsf{hi}}$ tree exponentiates
-/// $g^{2^{2^k}}$. So column $(t, l)$ is the Frobenius power $\varphi^{ws}$ of the shared table
-/// column $g^{(\cdot)}$, with $s = l$ for $t \in \{a, c_{\textsf{lo}}\}$ and $s = \textsf{N\_LIMBS}
-/// + l$ for $t = c_{\textsf{hi}}$.
-pub fn limb_column_twists() -> [usize; N_LIMB_COLUMNS] {
-	std::array::from_fn(|j| {
-		let (tree, limb) = (j / N_LIMBS, j % N_LIMBS);
-		let s = if tree == 2 { N_LIMBS + limb } else { limb };
-		LIMB_BITS * s
-	})
-}
-
-/// Twist a limb-column evaluation claim onto the shared generator table.
-///
-/// The limb column satisfies $L = \varphi^{a} \circ U$ pointwise on the cube, where $U$ is the
-/// looked-up column of the shared table and $a$ is the twist amount. Since $\varphi$ is
-/// $\mathbb{F}_2$-linear and fixes the cube, the MLE claim twists as $\widetilde{U}
-/// (\varphi^{-a}(r)) = \varphi^{-a}(\widetilde{L}(r))$, applying $\varphi^{-a}$ to the value and
-/// every point coordinate.
-pub fn twist_limb_claim<F>(twist: usize, eval_point: &[F], eval: F) -> (Vec<F>, F)
-where
-	F: FieldOps,
-	F::Scalar: BinaryField,
-{
-	let twisted_point = eval_point
-		.iter()
-		.map(|coord| inv_frobenius(coord.clone(), twist))
-		.collect();
-	(twisted_point, inv_frobenius(eval, twist))
-}
-
-/// Evaluate the MLE of the fixed-base power table `i ↦ g^i` at a point.
-///
-/// Row $i$ is the product over the set bits $j$ of $i$ of $g^{2^j}$, so the MLE factors as
-/// $\prod_j \textsf{select}(y_j, g^{2^j})$ with $\textsf{select}(S, V) = S \cdot (V - 1) + 1$ —
-/// the same select formulation as the exponentiation tree leaves. The verifier evaluates this
-/// directly in `point.len()` multiplications, so the table needs no commitment.
-pub fn eval_power_table_mle<F, E>(point: &[E]) -> E
-where
-	F: BinaryField,
-	E: FieldOps<Scalar = F> + From<F>,
-{
-	let one = E::one();
-	iter::zip(iterate(F::MULTIPLICATIVE_GENERATOR, |g| g.square()), point)
-		.map(|(power, coord)| coord.clone() * (E::from(power) - one.clone()) + one.clone())
-		.fold(E::one(), |acc, factor| acc * factor)
 }

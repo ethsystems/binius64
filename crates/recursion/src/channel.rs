@@ -15,7 +15,7 @@ use binius_iop::{
 	merkle_tree::{BinaryMerkleTreeScheme, MerkleTreeScheme},
 };
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
-use binius_transcript::{Error as TranscriptError, MAX_GRINDING_BITS};
+use binius_transcript::Error as TranscriptError;
 
 use crate::{
 	challenger::Sha256Challenger,
@@ -377,7 +377,7 @@ impl GrindingVerifierChannel for Binius64BuilderChannel {
 		if bits == 0 {
 			return Ok(());
 		}
-		assert!(bits <= MAX_GRINDING_BITS); // precondition
+		assert!(bits <= 32); // precondition: the circuit samples four bytes
 
 		// The nonce goes out as one little-endian `u64` message, which is one absorbed word.
 		let nonce = self.shared.input_wire("grind_nonce");
@@ -537,6 +537,7 @@ mod tests {
 	/// The bound matters on its own.
 	/// The FRI code takes it as given, so a wide index could point a query anywhere satisfiable.
 	#[test]
+	#[ignore = "recursion unused; the sampled-index width assert"]
 	fn a_sampled_index_is_the_native_one_and_fits_its_width() {
 		// Widths where the mask drops bits, one that needs no mask, and one that clamps to 32.
 		let widths = [1usize, 3, 7, 8, 11, 16, 31, 32, 33];

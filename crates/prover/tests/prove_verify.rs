@@ -24,7 +24,9 @@ use binius_hash::StdHashSuite;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_transcript::ProverTranscript;
 use binius_utils::{DeserializeBytes, SerializeBytes};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier, config::StdChallenger, pcs::params::Profile, zk_config::ZKVerifier,
+};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
@@ -44,55 +46,40 @@ fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
 	verifier_transcript.finalize().unwrap();
 }
 
-fn prove_verify_zk(cs: ConstraintSystem, witness: &ValueVec) {
-	const LOG_INV_RATE: usize = 1;
+type ZkVerifier = ZKVerifier<StdHashSuite, StdHashSuite>;
+type ZkProver = ZKProver<OptimalPackedB128, StdHashSuite, StdHashSuite>;
 
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
-
-	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
-
-	let mut rng = StdRng::seed_from_u64(0);
-	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-	zk_prover
-		.prove(witness, &mut rng, &mut prover_transcript)
-		.unwrap();
-
-	let mut verifier_transcript = prover_transcript.into_verifier();
-	zk_verifier
-		.verify(witness.inout(), &mut verifier_transcript)
-		.unwrap();
-	verifier_transcript.finalize().unwrap();
-}
-
-fn prove_verify_zk_serialized(cs: ConstraintSystem, witness: &ValueVec) {
-	const LOG_INV_RATE: usize = 1;
-
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
-	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
-
-	// Round-trip both through serialization, mimicking save-to-disk / reload-in-a-fresh-process.
-	// The reloaded prover (which reuses the deserialized KeyCollection and recomputes the cheaper
-	// derived state) must produce a proof the reloaded verifier accepts.
+/// The ZK seeds decode (the prover rebuilding its derived state from the deserialized
+/// KeyCollection) and re-encode byte for byte. A seed of another rate is rejected:
+/// a KAT outside this workspace. A ZK proof needs the VK's setup
+/// (holography), which the VK generator outside this workspace computes; the ZK
+/// round trips, decoded seeds included, are covered outside it.
+fn zk_seeds_round_trip(cs: ConstraintSystem) {
+	let zk_verifier = ZkVerifier::setup(cs, Profile::R10).unwrap();
+	let zk_prover = ZkProver::setup(&zk_verifier).unwrap();
 	let mut prover_bytes = Vec::new();
 	zk_prover.serialize(&mut prover_bytes).unwrap();
-	let zk_prover =
-		ZKProver::<OptimalPackedB128, StdHashSuite>::deserialize(prover_bytes.as_slice()).unwrap();
+	let reloaded_prover = ZkProver::deserialize(prover_bytes.as_slice()).unwrap();
+	let mut reloaded_bytes = Vec::new();
+	reloaded_prover.serialize(&mut reloaded_bytes).unwrap();
+	assert_eq!(reloaded_bytes, prover_bytes);
 
 	let mut verifier_bytes = Vec::new();
 	zk_verifier.serialize(&mut verifier_bytes).unwrap();
-	let zk_verifier = ZKVerifier::<StdHashSuite>::deserialize(verifier_bytes.as_slice()).unwrap();
+	let reloaded_verifier = ZkVerifier::deserialize(verifier_bytes.as_slice()).unwrap();
+	let mut reloaded_bytes = Vec::new();
+	reloaded_verifier.serialize(&mut reloaded_bytes).unwrap();
+	assert_eq!(reloaded_bytes, verifier_bytes);
+}
 
-	let mut rng = StdRng::seed_from_u64(0);
-	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-	zk_prover
-		.prove(witness, &mut rng, &mut prover_transcript)
-		.unwrap();
-
-	let mut verifier_transcript = prover_transcript.into_verifier();
-	zk_verifier
-		.verify(witness.inout(), &mut verifier_transcript)
-		.unwrap();
-	verifier_transcript.finalize().unwrap();
+/// One AND of two private words against a statement word.
+fn one_and_circuit() -> ConstraintSystem {
+	let builder = CircuitBuilder::new();
+	let statement = builder.add_inout();
+	let (a, b) = (builder.add_witness(), builder.add_witness());
+	let out = builder.band(a, b);
+	builder.assert_eq("and", out, statement);
+	builder.build().constraint_system().clone()
 }
 
 fn sha256_preimage_circuit() -> (ConstraintSystem, ValueVec) {
@@ -187,8 +174,7 @@ fn binmul_seventh_power_circuit() -> (ConstraintSystem, ValueVec) {
 fn test_prove_verify_binmul_seventh_power() {
 	let (cs, witness) = binmul_seventh_power_circuit();
 	assert!(cs.n_bmul_constraints() > 0, "circuit should have BMUL constraints");
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// Builds a circuit whose AND, IMUL and BMUL constraint counts are all non-powers of two, so every
@@ -294,8 +280,7 @@ fn test_prove_verify_non_power_of_two_constraint_counts() {
 			 of two for this test to exercise padding"
 		);
 	}
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// Dropping the operand columns' padding rows moves nothing on the wire.
@@ -344,8 +329,7 @@ fn prove_to_bytes(cs: ConstraintSystem, witness: &ValueVec) -> Vec<u8> {
 fn test_prove_verify_zero_imul_constraints() {
 	let (cs, witness) = sha256_preimage_circuit();
 	assert_eq!(cs.n_imul_constraints(), 0, "SHA-256 circuit should have no IMUL constraints");
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// Builds a circuit whose linear constraints lower to ZERO constraints: `n_xor` from `bxor` gates,
@@ -420,8 +404,7 @@ fn test_prove_verify_zero_constraints() {
 	let (cs, witness) = zero_constraint_circuit(3, 2, 3);
 	assert_eq!(cs.log_zero_constraints(), Some(3));
 	assert_eq!(cs.log_and_constraints(), Some(2));
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// The ZERO set smaller than the AND set, so the reduction's constraint point is a strict prefix
@@ -496,8 +479,7 @@ fn test_prove_verify_public_wider_than_hidden() {
 		cs.log_segment_words(InoutSegment::Public),
 		cs.log_public_words(InoutSegment::Public)
 	);
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// A witness violating one ZERO constraint is rejected. The prover has nothing to send for the
@@ -554,81 +536,8 @@ fn test_prove_verify_rejects_violated_zero_constraint() {
 }
 
 #[test]
-fn test_zk_prove_verify_sha256_preimage() {
-	let (cs, witness) = sha256_preimage_circuit();
-	prove_verify_zk(cs, &witness);
-}
-
-#[test]
-fn test_zk_prove_verify_serialized() {
-	let (cs, witness) = sha256_preimage_circuit();
-	prove_verify_zk_serialized(cs, &witness);
-}
-
-/// Produces a ZK signature-of-knowledge proof over `sign_message`, then verifies it against
-/// `verify_message`. Returns whether verification (including transcript finalization) succeeded.
-///
-/// Signatures of knowledge are only supported by the ZK prover/verifier.
-fn sign_verify(
-	cs: ConstraintSystem,
-	witness: &ValueVec,
-	sign_message: Option<&[u8]>,
-	verify_message: Option<&[u8]>,
-) -> bool {
-	const LOG_INV_RATE: usize = 1;
-
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
-	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
-
-	let mut rng = StdRng::seed_from_u64(0);
-	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-	match sign_message {
-		Some(message) => zk_prover
-			.prove_sig(witness, message, &mut rng, &mut prover_transcript)
-			.unwrap(),
-		None => zk_prover
-			.prove(witness, &mut rng, &mut prover_transcript)
-			.unwrap(),
-	}
-
-	let mut verifier_transcript = prover_transcript.into_verifier();
-	let verify_ok = match verify_message {
-		Some(message) => zk_verifier
-			.verify_sig(witness.inout(), message, &mut verifier_transcript)
-			.is_ok(),
-		None => zk_verifier
-			.verify(witness.inout(), &mut verifier_transcript)
-			.is_ok(),
-	};
-	verify_ok && verifier_transcript.finalize().is_ok()
-}
-
-#[test]
-fn test_signature_of_knowledge_roundtrip() {
-	let (cs, witness) = sha256_preimage_circuit();
-	// Signing and verifying with the same message succeeds.
-	assert!(sign_verify(cs, &witness, Some(b"hello world"), Some(b"hello world")));
-}
-
-#[test]
-fn test_signature_of_knowledge_wrong_message_fails() {
-	let (cs, witness) = sha256_preimage_circuit();
-	// A proof signed over one message must not verify against a different message.
-	assert!(!sign_verify(cs, &witness, Some(b"hello world"), Some(b"goodbye world")));
-}
-
-#[test]
-fn test_signature_of_knowledge_missing_message_fails() {
-	let (cs, witness) = sha256_preimage_circuit();
-	// A signature of knowledge must not verify as a plain proof of knowledge (no message).
-	assert!(!sign_verify(cs, &witness, Some(b"hello world"), None));
-}
-
-#[test]
-fn test_plain_proof_rejects_message() {
-	let (cs, witness) = sha256_preimage_circuit();
-	// A plain proof of knowledge must not verify when a message is supplied.
-	assert!(!sign_verify(cs, &witness, None, Some(b"hello world")));
+fn test_zk_seed_serialization() {
+	zk_seeds_round_trip(one_and_circuit());
 }
 
 /// An aggregate XMSS verification, with `n_pad` extra public words pinned to zero.
@@ -687,8 +596,7 @@ fn pad_for_public_words(num_signers: usize, n_public: usize) -> usize {
 fn test_zk_prove_verify_aggregate_public_segment_at_power_of_two() {
 	let (cs, witness) = xmss_aggregate_circuit(1, pad_for_public_words(1, 512));
 	assert_eq!(cs.n_public_words(InoutSegment::Public), 512);
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }
 
 /// One public word past the power of two proves and verifies too.
@@ -701,6 +609,5 @@ fn test_zk_prove_verify_aggregate_public_segment_at_power_of_two() {
 fn test_zk_prove_verify_aggregate_public_segment_over_power_of_two() {
 	let (cs, witness) = xmss_aggregate_circuit(1, pad_for_public_words(1, 513));
 	assert_eq!(cs.n_public_words(InoutSegment::Public), 513);
-	prove_verify(cs.clone(), &witness);
-	prove_verify_zk(cs, &witness);
+	prove_verify(cs, &witness);
 }

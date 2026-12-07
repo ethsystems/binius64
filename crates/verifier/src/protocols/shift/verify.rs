@@ -10,11 +10,12 @@ use binius_ip::{
 	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
 };
 use binius_math::{
-	BinarySubspace,
 	inner_product::inner_product,
 	line::extrapolate_line,
-	multilinear::{eq::eq_ind_partial_eval_scalars, evaluate::evaluate_inplace_scalars},
-	univariate::EvaluationDomain,
+	multilinear::{
+		eq::{eq_ind, eq_ind_partial_eval_scalars},
+		evaluate::evaluate_inplace_scalars,
+	},
 };
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 use getset::Getters;
@@ -228,8 +229,8 @@ where
 /// ```
 ///
 /// where `monster_eval` is the prover's claimed wiring evaluation — the AND, IMUL and BMUL
-/// constraint polynomials summed — scaled by the sumcheck's two bit-index factors, the Lagrange
-/// weights and the interpolated shift indicators, both at `r_i`.
+/// constraint polynomials summed — scaled by the sumcheck's two bit-index factors, the bit weights
+/// `eq(r_I, ·)` of the constraint reductions and the interpolated shift indicators, both at `r_i`.
 ///
 /// That claim is not checked here. It comes back as a [`WiringEvalClaim`], holding the function
 /// that evaluates the wiring multilinear from public-channel-derived values together with the
@@ -265,8 +266,7 @@ pub fn check_eval<'a, F, C>(
 	wiring: &'a WiringInfo,
 	public_eval: C::Elem,
 	r_x: &[C::Elem],
-	subspace: &BinarySubspace<F>,
-	r_zhat_prime: &C::Elem,
+	bit_point: &[C::Elem],
 	output: &VerifyOutput<C::Elem>,
 	channel: &mut C,
 ) -> Result<WiringEvalClaim<'a, C::Elem>, Error>
@@ -291,11 +291,12 @@ where
 	} = output;
 
 	// Three of the sumcheck's five factors are the verifier's to evaluate from the bit-index
-	// challenges alone: the Lagrange weights of the univariate challenge at `r_i`, and the two
-	// shift indicators, one per slot of a term's shift sequence. The indicators chain through the
-	// intermediate word — the outer one carries the output bit down to `r_k`, the inner one carries
-	// `r_k` down to the witness bit — which is what makes a sequence of two shifts one index entry.
-	let l_tilde_eval = evaluate_inplace_scalars(subspace.lagrange_evals(r_zhat_prime), r_i);
+	// challenges alone: the bit weights `eq(r_I, ·)` at `r_i` (M3), and the two shift indicators,
+	// one per slot of a term's shift sequence. The indicators chain through the intermediate word —
+	// the outer one carries the output bit down to `r_k`, the inner one carries `r_k` down to the
+	// witness bit — which is what makes a sequence of two shifts one index entry.
+	let l_tilde_eval = eq_ind(bit_point, r_i);
+
 	let outer_ind_eval =
 		evaluate_inplace_scalars(&mut evaluate_shift_inds(r_i, r_k, r_s_outer)[..], r_v_outer);
 	let inner_ind_eval =

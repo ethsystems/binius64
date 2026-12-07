@@ -3,21 +3,20 @@
 use std::{fs::File, io::Write, iter::repeat_with, slice};
 
 use binius_field::Field;
-use binius_utils::{DeserializeBytes, SerializeBytes};
+use binius_utils::{DeserializeBytes, SerializeBytes, rayon::prelude::*};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::{
 	error::Error,
 	fiat_shamir::{Challenger, FiatShamirBuf},
 };
-use crate::fiat_shamir::{CanSample, CanSampleBits, sample_bits_reader};
+use crate::fiat_shamir::{CanSample, CanSampleBits, sample_bits_reader, sample_grind_bits};
 
 /// Largest proof-of-work difficulty the transcript accepts, in bits.
 ///
-/// The sampler masks what it returns to 32 bits.
-/// A larger difficulty could not be expressed, and would silently weaken to this one.
-/// A 32-bit grind already costs about four billion hashes, so the cap never binds in practice.
-pub const MAX_GRINDING_BITS: usize = 32;
+/// Up to 32 bits the sampler reads four bytes; above that it reads eight.
+/// The samplers panic on a width they cannot hold, so a difficulty never weakens silently.
+pub const MAX_GRINDING_BITS: usize = 64;
 
 /// Configuration options for transcript behavior
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +121,7 @@ impl<Challenger_: Challenger> VerifierTranscript<Challenger_> {
 	///
 	/// ## Preconditions
 	///
-	/// * `bits` must be at most 32, which is the width the sampler masks to.
+	/// * `bits` must be at most [`MAX_GRINDING_BITS`].
 	pub fn verify_grind(&mut self, bits: usize) -> Result<u64, Error> {
 		assert!(
 			bits <= MAX_GRINDING_BITS,
@@ -130,11 +129,31 @@ impl<Challenger_: Challenger> VerifierTranscript<Challenger_> {
 		);
 
 		let nonce = self.message().read::<u64>()?;
-		let sampled = CanSampleBits::<u32>::sample_bits(self, bits);
+		self.verify_grind_sample(bits)?;
+		Ok(nonce)
+	}
+
+	/// The second half of [`Self::verify_grind`]: samples `bits` and requires every one of them
+	/// to be zero. The caller has read the nonce through [`Self::message`] just before, so it can
+	/// check the nonce's encoding before the work.
+	///
+	/// ## Errors
+	///
+	/// Returns [`Error::InsufficientWork`] when the sampled bits are not all zero.
+	///
+	/// ## Preconditions
+	///
+	/// * `bits` must be at most [`MAX_GRINDING_BITS`].
+	pub fn verify_grind_sample(&mut self, bits: usize) -> Result<(), Error> {
+		assert!(
+			bits <= MAX_GRINDING_BITS,
+			"precondition: bits must be at most {MAX_GRINDING_BITS}"
+		);
+		let sampled = sample_grind_bits(self.combined.challenger.sampler(), bits);
 		if sampled != 0 {
 			return Err(Error::InsufficientWork { bits, sampled });
 		}
-		Ok(nonce)
+		Ok(())
 	}
 }
 
@@ -349,18 +368,21 @@ impl<Challenger_: Challenger> ProverTranscript<Challenger_> {
 	/// Every term derived from that challenge therefore gains `bits` of soundness.
 	/// That is how a protocol buys back a term no query count can touch.
 	///
-	/// The search is the obvious one: try nonces in order until one lands.
+	/// The search returns the smallest landing nonce, the one a serial scan from zero finds.
 	/// A trial is one challenger observation plus one sample, and lands with probability `2^-bits`.
 	/// The expected cost is therefore `2^bits` trials.
-	/// The search is serial, so a caller pays that in wall clock.
+	/// Trials run in parallel over windows of consecutive nonces; the first window holding a
+	/// landing nonce gives its smallest one.
 	///
 	/// ## Preconditions
 	///
-	/// * `bits` must be at most 32, which is the width the sampler masks to.
+	/// * `bits` must be at most [`MAX_GRINDING_BITS`].
 	pub fn grind(&mut self, bits: usize) -> u64
 	where
-		Challenger_: Clone,
+		Challenger_: Clone + Send + Sync,
 	{
+		const LOG_WINDOW: u32 = 16;
+
 		assert!(
 			bits <= MAX_GRINDING_BITS,
 			"precondition: bits must be at most {MAX_GRINDING_BITS}"
@@ -369,18 +391,25 @@ impl<Challenger_: Challenger> ProverTranscript<Challenger_> {
 		// Trial on a clone so a failed nonce leaves the real challenger untouched. Observing the
 		// nonce's little-endian bytes is what `write::<u64>` feeds the challenger, so the two
 		// agree.
-		let mut nonce = 0u64;
-		loop {
-			let mut trial = self.combined.challenger.clone();
+		let challenger = &self.combined.challenger;
+		let lands = |nonce: u64| {
+			let mut trial = challenger.clone();
 			trial.observer().put_slice(&nonce.to_le_bytes());
-			if sample_bits_reader(trial.sampler(), bits) == 0 {
-				break;
+			sample_grind_bits(trial.sampler(), bits) == 0
+		};
+		let mut start = 0u64;
+		let nonce = loop {
+			let window = start..start.saturating_add(1 << LOG_WINDOW);
+			if let Some(nonce) = window.into_par_iter().find_first(|&nonce| lands(nonce)) {
+				break nonce;
 			}
-			nonce += 1;
-		}
+			start = start
+				.checked_add(1 << LOG_WINDOW)
+				.expect("a 64-bit nonce space holds a landing nonce for bits <= 64");
+		};
 
 		self.message().write(&nonce);
-		let sampled = CanSampleBits::<u32>::sample_bits(self, bits);
+		let sampled = sample_grind_bits(self.combined.challenger.sampler(), bits);
 		debug_assert_eq!(sampled, 0, "the nonce search only exits on a landing nonce");
 		nonce
 	}
@@ -676,7 +705,7 @@ mod tests {
 	}
 
 	#[test]
-	#[should_panic(expected = "bits must be at most 32")]
+	#[should_panic(expected = "bits must be at most 64")]
 	fn a_difficulty_past_the_sampler_width_is_rejected() {
 		ProverTranscript::new(HasherChallenger::<Sha256>::default()).grind(MAX_GRINDING_BITS + 1);
 	}

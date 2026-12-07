@@ -30,7 +30,6 @@ use binius_utils::{
 	},
 };
 use itertools::izip;
-use rand::{CryptoRng, SeedableRng, rngs::StdRng};
 
 use crate::{
 	basefold::prove_mlecheck_basefold,
@@ -60,28 +59,35 @@ struct CommittedOracleData<P: PackedField, C, Data: Deref<Target = [P]>> {
 }
 
 /// A committed-oracle relation queued for the single batched opening.
-struct QueuedRelation<P: PackedField, Data: Deref<Target = [P]>> {
+pub(crate) struct QueuedRelation<P: PackedField, Data: Deref<Target = [P]>> {
 	/// The transparent multilinear `t` the message is opened against, backed by the caller's
 	/// allocator. Its zero padding is never written.
-	transparent: StructuredBuffer<P, Data>,
+	pub(crate) transparent: StructuredBuffer<P, Data>,
 	/// The claimed inner product `s = <pi, t>`.
-	claim: P::Scalar,
+	pub(crate) claim: P::Scalar,
 }
 
 /// One oracle's queued relations, batched into a single relation.
-struct BatchedRelation<P: PackedField, Data: Deref<Target = [P]>> {
+pub(crate) struct BatchedRelation<P: PackedField, Data: Deref<Target = [P]>> {
 	/// The batched transparent `T`, with every value written out.
-	transparent: FieldBuffer<P, Data>,
+	pub(crate) transparent: FieldBuffer<P, Data>,
 	/// The batched claim `S = <pi, T>`.
-	claim: P::Scalar,
+	pub(crate) claim: P::Scalar,
 }
+
+/// The mask of a ZK oracle: `mask(oracle, p)` is mask entry `p` of committed oracle `oracle`.
+///
+/// A mask is what hides a committed witness at the positions the verifier opens, so each entry
+/// must be uniform and independent of everything else: it is derived from the proof's
+/// `ProverRand` (`ProverRand::pcs_mask`).
+pub type MaskFn<'a, F> = dyn Fn(usize, u64) -> F + Sync + 'a;
 
 /// A prover channel that uses ZK BaseFold for all oracle commitments and openings.
 ///
-/// This channel owns an [`StdRng`] and generates random masks internally during
-/// [`send_oracle`](IOPProverChannel::send_oracle). The caller provides only the raw witness
-/// buffer (not doubled). The channel handles:
-/// - Generating a random mask of equal length
+/// This channel builds each ZK oracle's mask during
+/// [`send_oracle`](IOPProverChannel::send_oracle) from the caller's [`MaskFn`]. The caller
+/// provides only the raw witness buffer (not doubled). The channel handles:
+/// - Building the mask, of equal length
 /// - Interleaving witness and mask for FRI commitment
 /// - Running ZK BaseFold proofs in [`Self::finish`]
 ///
@@ -113,7 +119,8 @@ where
 	/// index and opened together in [`Self::finish`]. One entry per committed oracle, so its
 	/// length is also the number of oracles committed so far.
 	queue: Vec<Vec<QueuedRelation<P, A::Vec<P>>>>,
-	rng: StdRng,
+	/// The masks of the ZK oracles; `None` when every oracle is non-ZK.
+	masks: Option<&'a MaskFn<'a, F>>,
 	/// The allocator every codeword, mask and encode temporary is drawn from.
 	alloc: A,
 }
@@ -132,17 +139,19 @@ where
 	/// The FRI parameters should already account for ZK (log_batch_size = 1, doubled message
 	/// length).
 	///
-	/// The RNG seeds the channel's own generator, whose only output is the ZK masks.
-	/// A mask is what hides a committed witness at the positions the verifier opens.
-	/// Hiding is therefore only as strong as this RNG, so it must be a cryptographic one.
+	/// `masks` gives every ZK oracle its mask; it may be `None` only if no oracle is ZK.
 	pub fn new(
 		channel: Channel,
 		ntt: &'a NTT,
 		oracle_specs: Vec<OracleSpec>,
 		fri_params: FRIParams<F>,
-		mut rng: impl CryptoRng,
+		masks: Option<&'a MaskFn<'a, F>>,
 		alloc: A,
 	) -> Self {
+		assert!(
+			masks.is_some() || oracle_specs.iter().all(|spec| !spec.is_zk),
+			"precondition: a ZK oracle needs a mask"
+		);
 		Self {
 			channel,
 			ntt,
@@ -150,7 +159,7 @@ where
 			fri_params,
 			committed_oracles: Vec::new(),
 			queue: Vec::new(),
-			rng: StdRng::from_rng(&mut rng),
+			masks,
 			alloc,
 		}
 	}
@@ -172,7 +181,7 @@ where
 			fri_params,
 			committed_oracles,
 			queue,
-			rng: _,
+			masks: _,
 			alloc,
 		} = self;
 
@@ -427,7 +436,7 @@ fn prove_batch_zk_basefold<A, F, P, NTT, Channel>(
 /// buffer, and an oracle carrying only that relation folds nothing.
 ///
 /// Mirrors [`binius_iop::basefold::channel`]'s verifier-side batching.
-fn batch_relations_per_oracle<A, F, P, Channel>(
+pub(crate) fn batch_relations_per_oracle<A, F, P, Channel>(
 	channel: &mut Channel,
 	relations: Vec<Vec<QueuedRelation<P, A::Vec<P>>>>,
 	alloc: &A,
@@ -436,7 +445,7 @@ where
 	A: Allocator,
 	F: BinaryField,
 	P: PackedField<Scalar = F>,
-	Channel: MerkleIPProverChannel<F>,
+	Channel: IPProverChannel<F>,
 {
 	let lambda = channel.sample();
 
@@ -659,12 +668,15 @@ where
 		// Encode oracle `index` of the combined FRI parameters. ZK oracles interleave a fresh mask
 		// (`encode_masked`); non-ZK oracles encode the message alone (`encode_interleaved`).
 		let (codeword, mask) = if spec.is_zk {
+			let masks = self
+				.masks
+				.expect("a ZK oracle has a mask (checked in `new`)");
 			let MaskedCodeword { codeword, mask } = fri::encode_masked(
 				&self.fri_params,
 				index,
 				self.ntt,
 				buffer.as_view(),
-				&mut self.rng,
+				|position| masks(index, position),
 				&self.alloc,
 			);
 			(codeword, Some(mask))
@@ -825,11 +837,12 @@ mod tests {
 			BaseFoldProverCompiler::<P, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		let prover_rng = StdRng::seed_from_u64(1);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				prover_rng,
+				&masks,
 				GlobalAllocator,
 			);
 
@@ -895,11 +908,12 @@ mod tests {
 			BaseFoldProverCompiler::<P, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		let prover_rng = StdRng::seed_from_u64(1);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				prover_rng,
+				&masks,
 				GlobalAllocator,
 			);
 
@@ -991,11 +1005,12 @@ mod tests {
 			BaseFoldProverCompiler::<P, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		let prover_rng = StdRng::seed_from_u64(1);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				prover_rng,
+				&masks,
 				GlobalAllocator,
 			);
 
@@ -1079,11 +1094,12 @@ mod tests {
 			BaseFoldProverCompiler::<P, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		let prover_rng = StdRng::seed_from_u64(1);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				prover_rng,
+				&masks,
 				GlobalAllocator,
 			);
 
@@ -1330,11 +1346,12 @@ mod tests {
 			BaseFoldProverCompiler::<P, _>::from_verifier_compiler(&verifier_compiler, ntt);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		let prover_rng = StdRng::seed_from_u64(1);
+		let rand = crate::prover_rand::ProverRand::new([1; 32]);
+		let masks = |oracle: usize, position: u64| rand.element(oracle as u8, position);
 		let mut prover_channel = prover_compiler
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
-				prover_rng,
+				&masks,
 				GlobalAllocator,
 			);
 

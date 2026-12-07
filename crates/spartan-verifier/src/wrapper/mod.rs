@@ -14,8 +14,76 @@ pub mod circuit_elem;
 pub mod gadgets;
 pub mod zk_wrapped_channel;
 
-pub use builder_channel::IronSpartanBuilderChannel;
+use std::iter;
+
+use binius_core::word::Word;
+use binius_field::{BinaryField, BinaryField1b as B1, ExtensionField};
+use binius_ip::channel::{public_eval_log_words, subset_sum_word};
+use binius_math::multilinear::eq::{eq_ind_partial_eval_scalars, eq_ind_zero};
+use binius_spartan_frontend::circuit_builder::CircuitBuilder;
+pub use builder_channel::{InoutKind, IronSpartanBuilderChannel};
+use circuit_elem::CircuitElem;
 pub use zk_wrapped_channel::ZKWrappedVerifierChannel;
+
+/// [`binius_ip::channel::WordIPVerifierChannel::eval_public_words`] in the wrapper circuit:
+/// a constant word contributes a sum of `eq(r_j, ·)` entries; an
+/// inout word contributes `Σ_j eq(r_j, j) · b_j` over the hinted bits of its packed inout wire.
+///
+/// `packed_inout` holds the `⌈n_inout / 2⌉` packed statement wires, word `2p` in the low half of
+/// wire `p` and word `2p + 1` in the high half.
+pub fn eval_public_words<F, B>(
+	constants: &[Word],
+	packed_inout: &[CircuitElem<F, B>],
+	n_inout: usize,
+	r_j: &[CircuitElem<F, B>],
+	r_y: &[CircuitElem<F, B>],
+) -> CircuitElem<F, B>
+where
+	F: BinaryField,
+	B: CircuitBuilder<Field = F>,
+{
+	let log_words = public_eval_log_words(constants.len() + n_inout);
+	let r_j_tensor = eq_ind_partial_eval_scalars(r_j);
+	let r_y_tensor = eq_ind_partial_eval_scalars(&r_y[..log_words]);
+	let constant_sums = constants
+		.iter()
+		.map(|&word| subset_sum_word(&r_j_tensor, word));
+	let inout_sums = packed_inout
+		.iter()
+		.flat_map(|packed| {
+			let bits = unpack_bits(packed);
+			bits.chunks(Word::BITS)
+				.map(|word_bits| {
+					iter::zip(&r_j_tensor, word_bits)
+						.map(|(weight, bit)| weight.clone() * bit.clone())
+						.sum::<CircuitElem<F, B>>()
+				})
+				.collect::<Vec<_>>()
+		})
+		.take(n_inout);
+	let sum = iter::zip(constant_sums.chain(inout_sums), r_y_tensor)
+		.map(|(word_eval, weight)| weight * word_eval)
+		.sum::<CircuitElem<F, B>>();
+	eq_ind_zero(&r_y[log_words..]) * sum
+}
+
+/// The bits of `elem`, constrained Boolean and recomposing to it ([`gadgets::unpack_bits`]).
+fn unpack_bits<F, B>(elem: &CircuitElem<F, B>) -> Vec<CircuitElem<F, B>>
+where
+	F: BinaryField,
+	B: CircuitBuilder<Field = F>,
+{
+	CircuitElem::combine_varlen(
+		&[elem],
+		F::N_BITS,
+		|vals| {
+			(0..F::N_BITS)
+				.map(|k| F::from(<F as ExtensionField<B1>>::get_base(&vals[0], k)))
+				.collect()
+		},
+		|builder, wires| gadgets::unpack_bits(builder, wires[0]),
+	)
+}
 
 #[cfg(test)]
 mod tests {
@@ -38,8 +106,7 @@ mod tests {
 	/// Helper to create a private-backed `BuildElem` wire from a ConstraintBuilder Rc for tests.
 	///
 	/// Uses a precommit wire (the real source of a private wire in wrapper usage — the OTP key) so
-	/// that arithmetic on it stays private and records constraints. An inout-backed wire would
-	/// instead be elided into a derived wire with no constraint.
+	/// that arithmetic on it records constraints.
 	fn alloc_private_wire(rc: &Rc<std::cell::RefCell<ConstraintBuilder<B128>>>) -> BuildElem {
 		let wire = rc.borrow_mut().alloc_precommit();
 		BuildElem::wire(rc, wire)

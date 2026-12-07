@@ -1,15 +1,17 @@
 // Copyright 2025 Irreducible Inc.
 
-use std::iter;
+use std::{iter, sync::OnceLock};
 
-use binius_field::{BinaryField, ExtensionField, FieldOps, PackedField};
+use binius_field::{
+	BinaryField, ExtensionField, Field, FieldOps, PackedField, arithmetic_traits::Square,
+};
 use binius_ip::channel::IPVerifierChannel;
 use binius_math::{
 	multilinear::{eq::eq_ind_partial_eval_scalars, evaluate::evaluate_inplace_scalars},
 	tensor_algebra::TensorAlgebra,
 };
 
-use crate::config::B1;
+use crate::config::{B1, B128};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -121,4 +123,91 @@ where
 	);
 
 	tensor_eval.fold_vertical(expanded_row_batch_query)
+}
+
+/// [`eval_rs_eq`] in the closed form, for the wrapper circuit:
+///
+/// ```text
+/// A(q) = Σ_{k<128} c_k · Π_i (1 + z_i^(2^k) + q_i),   c_k = Σ_{u<128} eq(r'', u) · (β*_u)^(2^k)
+/// ```
+///
+/// with `β*` the trace-dual basis of the bit basis (`Tr(x^i · β*_j) = [i = j]`); the
+/// `(β*_u)^(2^k)` are constants. It equals [`eval_rs_eq`]
+/// and costs only products and squarings.
+///
+/// ## Pre-conditions
+///
+/// * the lengths of `z_vals` and `query` are equal
+/// * the length of `expanded_row_batch_query` is 128
+pub fn eval_rs_eq_closed<E>(z_vals: &[E], query: &[E], expanded_row_batch_query: &[E]) -> E
+where
+	E: FieldOps<Scalar = B128> + From<B128>,
+{
+	assert_eq!(z_vals.len(), query.len()); // pre-condition
+	assert_eq!(expanded_row_batch_query.len(), B128::N_BITS); // pre-condition
+
+	let powers = trace_dual_powers();
+	let mut z_powers = z_vals.to_vec();
+	let mut acc = E::zero();
+	for k in 0..B128::N_BITS {
+		let c_k = expanded_row_batch_query
+			.iter()
+			.enumerate()
+			.map(|(u, eq_u)| eq_u.clone() * E::from(powers[u * B128::N_BITS + k]))
+			.sum::<E>();
+		let product = iter::zip(&z_powers, query)
+			.map(|(z, q)| E::one() + z.clone() + q.clone())
+			.product::<E>();
+		acc += c_k * product;
+		if k + 1 < B128::N_BITS {
+			for z in &mut z_powers {
+				*z = z.clone().square();
+			}
+		}
+	}
+	acc
+}
+
+/// `(β*_u)^(2^k)` at index `u·128 + k`, for the trace-dual basis `β*` of the bit basis `{x^i}`.
+fn trace_dual_powers() -> &'static [B128] {
+	static POWERS: OnceLock<Vec<B128>> = OnceLock::new();
+	POWERS.get_or_init(|| {
+		let n = B128::N_BITS;
+		let trace = |y: B128| -> B128 {
+			iter::successors(Some(y), |p| Some(p.square()))
+				.take(n)
+				.sum()
+		};
+		let x_pow = |i: usize| B128::new(1 << i);
+		// Gauss-Jordan over F2 on [T | I], T_{l,i} = Tr(x^{l+i}): row j of T^-1 is β*_j's bits.
+		let mut t = (0..n)
+			.map(|l| {
+				(0..n)
+					.filter(|&i| trace(x_pow(l) * x_pow(i)) == B128::ONE)
+					.fold(0u128, |row, i| row | 1 << i)
+			})
+			.collect::<Vec<_>>();
+		let mut inverse = (0..n).map(|l| 1u128 << l).collect::<Vec<_>>();
+		for col in 0..n {
+			let pivot = (col..n)
+				.find(|&row| (t[row] >> col) & 1 == 1)
+				.expect("the trace form is non-degenerate");
+			t.swap(col, pivot);
+			inverse.swap(col, pivot);
+			for row in 0..n {
+				if row != col && (t[row] >> col) & 1 == 1 {
+					t[row] ^= t[col];
+					inverse[row] ^= inverse[col];
+				}
+			}
+		}
+		let dual = inverse.into_iter().map(B128::new).collect::<Vec<_>>();
+		for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+			let expected = if i == j { B128::ONE } else { B128::ZERO };
+			assert_eq!(trace(x_pow(i) * dual[j]), expected, "β* is the trace-dual basis");
+		}
+		dual.iter()
+			.flat_map(|&d| iter::successors(Some(d), |p| Some(p.square())).take(n))
+			.collect()
+	})
 }

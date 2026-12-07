@@ -5,7 +5,7 @@ use binius_compute::Allocator;
 use binius_core::word::Word;
 use binius_field::{BinaryField, PackedField};
 use binius_ip_prover::channel::IPProverChannel;
-use binius_math::{BinarySubspace, univariate::EvaluationDomain};
+use binius_math::multilinear::eq::eq_ind_partial_eval;
 
 use super::{
 	SegmentWords,
@@ -34,7 +34,6 @@ use super::{
 /// - `public_words`: the constants followed by the inout values, as the circuit declares them.
 /// - `hidden_words`: the private values, as the circuit declares them.
 /// - `claims`: the operand evaluation claims, all at one constraint point.
-/// - `domain_subspace`: the univariate evaluation domain.
 /// - `channel`: the prover channel the interactive rounds run over.
 /// - `alloc`: the allocator the intermediate buffers are drawn from.
 ///
@@ -47,7 +46,6 @@ pub fn prove<F, P, Channel, A>(
 	public_words: &[Word],
 	hidden_words: &[Word],
 	claims: OperandClaims<F>,
-	domain_subspace: &BinarySubspace<F>,
 	channel: &mut Channel,
 	alloc: &A,
 ) -> ShiftOutput<F>
@@ -72,9 +70,9 @@ where
 		claims.prepare(channel)
 	};
 
-	// The weights the reduction's first factor carries, one per bit position.
+	// The weights the reduction's first factor carries, one per bit position: `eq(r_I, ·)` (M3).
 	// Phase 1 and phase 3 both need them, so they are computed once here.
-	let oblong_weights = domain_subspace.lagrange_evals_buffer(prepared.r_zhat_prime);
+	let oblong_weights = eq_ind_partial_eval::<F>(&prepared.r_i);
 
 	// Phase 1: bind the shift variant, the shift amount, and the bit position.
 	let phase_1_output = prove_phase_1::<_, P, _, _>(

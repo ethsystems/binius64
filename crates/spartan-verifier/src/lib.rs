@@ -35,7 +35,7 @@ pub mod wrapper;
 
 use std::{marker::PhantomData, rc::Rc};
 
-use binius_field::{BinaryField, Field, field::FieldOps};
+use binius_field::{BinaryField, Field, Ghash128b, field::FieldOps};
 use binius_hash::HashSuite;
 use binius_iop::{
 	basefold,
@@ -47,6 +47,7 @@ use binius_iop::{
 	},
 	fri::{self, MinProofSizeStrategy},
 	merkle_tree::BinaryMerkleTreeScheme,
+	pcs::holo::{OuterInstance, SharedHoloState, deferred_transparent},
 };
 use binius_ip::{channel::IPVerifierChannel, mlecheck, sumcheck};
 use binius_math::{multilinear::eq::eq_ind_partial_eval_scalars, univariate::evaluate_univariate};
@@ -187,8 +188,10 @@ impl<F: Field> IOPVerifier<F> {
 		// It is still flagged witness-dependent so the protocol keeps treating it as secret.
 		let private_oracle =
 			channel.recv_oracle(cs.private_len(), cs.log_private() as usize, true)?;
-		let (m_n, m_d) = cs.mask_dims();
-		let mask_oracle = channel.recv_oracle(1 << (m_n + m_d), m_n + m_d, true)?;
+		// The committed mask g' holds the Libra buffer at its odd positions and its fill at even
+		// ones, so it has one variable more than the buffer.
+		let log_mask = mask_oracle_log_len(cs);
+		let mask_oracle = channel.recv_oracle(1 << log_mask, log_mask, true)?;
 
 		// Verify the multiplication constraints.
 		let MulcheckOutput {
@@ -239,6 +242,82 @@ impl<F: Field> IOPVerifier<F> {
 		channel.verify_oracle_relation(private_oracle, private_transparent, private_claim)?;
 		channel.verify_oracle_relation(mask_oracle, mask_transparent, mask_eval)?;
 
+		Ok(())
+	}
+}
+
+impl IOPVerifier<Ghash128b> {
+	/// Verifies the outer proof with the holography's changes
+	/// on the PCS channel of a holographic opening.
+	///
+	/// The operands are batched by `o ∈ K^2` with weights `eq(o, op)` (A = 0, B = 1, C = 2) in
+	/// place of `λ`. The public segment's contribution is not evaluated natively: the prover
+	/// sends `k_c = K̃(r_x, o)` (the constants, opened on the setup row `S_const`) and
+	/// `p = ⟨z_dyn, u_dyn⟩` (a public summand of Phase A), then the precommit claim. The
+	/// precommit and private transparents are deferred: their values at the Phase A point are
+	/// read after α and checked by the outer GKR. `state` carries `r_x`, `o`, `k_c`, `p` and
+	/// `z_dyn` to the opening.
+	pub fn verify_holographic<Channel>(
+		&self,
+		precommit_oracle: Channel::Oracle,
+		public: &[Ghash128b],
+		channel: &mut Channel,
+		state: &SharedHoloState,
+	) -> Result<(), Error>
+	where
+		Channel: IOPVerifierChannel<Ghash128b, Elem = Ghash128b>,
+	{
+		let cs = &self.constraint_system;
+		if public.len() != 1 << cs.log_public() {
+			return Err(Error::IncorrectPublicInputLength {
+				expected: 1 << cs.log_public(),
+				actual: public.len(),
+			});
+		}
+
+		let private_oracle =
+			channel.recv_oracle(cs.private_len(), cs.log_private() as usize, true)?;
+		let log_mask = mask_oracle_log_len(cs);
+		let mask_oracle = channel.recv_oracle(1 << log_mask, log_mask, true)?;
+
+		let MulcheckOutput {
+			a_eval,
+			b_eval,
+			c_eval,
+			mask_eval,
+			r_x,
+		} = verify_mulcheck(cs, channel)?;
+
+		// o-batching: ω_op = eq(o, op), op two bits little-endian.
+		let o = [channel.sample(), channel.sample()];
+		let weights = eq_ind_partial_eval_scalars(&o);
+		let batched_sum = weights[0] * a_eval + weights[1] * b_eval + weights[2] * c_eval;
+
+		let k_c = channel.recv_one()?;
+		let p = channel.recv_one()?;
+		let precommit_claim = channel.recv_one()?;
+		let private_claim = batched_sum - k_c - p - precommit_claim;
+
+		let n_const = cs.constants().len();
+		state.borrow_mut().outer = Some(OuterInstance {
+			r_x: r_x.clone(),
+			o,
+			k_c,
+			p,
+			z_dyn: public[n_const..n_const + cs.n_inout() as usize].to_vec(),
+		});
+
+		channel.verify_oracle_relation(
+			precommit_oracle,
+			deferred_transparent(state, 0),
+			precommit_claim,
+		)?;
+		channel.verify_oracle_relation(
+			private_oracle,
+			deferred_transparent(state, 1),
+			private_claim,
+		)?;
+		channel.verify_oracle_relation(mask_oracle, mask_transparent(cs, &r_x), mask_eval)?;
 		Ok(())
 	}
 }
@@ -374,7 +453,17 @@ where
 	})
 }
 
+/// The number of variables of the committed mask g': the Libra buffer's `m_n + m_d`, plus the
+/// parity bit of the odd embedding.
+pub const fn mask_oracle_log_len<F: Field>(cs: &ConstraintSystemPadded<F>) -> usize {
+	let (m_n, m_d) = cs.mask_dims();
+	m_n + m_d + 1
+}
+
 /// Returns a closure that evaluates the mask transparent polynomial at a given point.
+///
+/// g' holds Libra buffer entry `i` at position `2i + 1`, so the transparent is
+/// `x_0 · libra_eval(x_1, …)`.
 fn mask_transparent<F: Field, E: FieldOps + 'static>(
 	cs: &ConstraintSystemPadded<F>,
 	r_x: &[E],
@@ -385,10 +474,11 @@ fn mask_transparent<F: Field, E: FieldOps + 'static>(
 	let r_x = r_x.to_vec();
 
 	Box::new(move |point: &[E]| {
+		let (parity, buffer_point) = point.split_first().expect("g' has the parity variable");
 		// Split into query_k (low-order bits) and query_j (high-order bits).
-		let (query_k, query_j) = point.split_at(m_d);
+		let (query_k, query_j) = buffer_point.split_at(m_d);
 
-		mlecheck::libra_eval(&r_x, query_j, query_k, n_vars, mask_degree)
+		parity.clone() * mlecheck::libra_eval(&r_x, query_j, query_k, n_vars, mask_degree)
 	})
 }
 

@@ -7,8 +7,7 @@ use binius_compute::{Allocator, CollectIntoAllocVec, VecLike};
 use binius_field::{BinaryField, PackedField};
 use binius_iop::fri::FRIParams;
 use binius_math::{FieldBuffer, FieldSlice, ntt::AdditiveNTT, reed_solomon::ReedSolomonCode};
-use binius_utils::rand::par_rand;
-use rand::{CryptoRng, rngs::StdRng};
+use binius_utils::rayon::prelude::*;
 
 /// Reed-Solomon encodes one input oracle's interleaved message.
 ///
@@ -88,12 +87,12 @@ pub struct MaskedCodeword<P: PackedField, Data: Deref<Target = [P]> = Vec<P>> {
 	pub mask: FieldBuffer<P, Data>,
 }
 
-/// Generates a random mask, interleaves it with the message, and Reed-Solomon encodes.
+/// Builds the mask, interleaves it with the message, and Reed-Solomon encodes.
 ///
-/// This is used for zero-knowledge FRI commitments. The function generates a random mask of
-/// equal length to the input message, concatenates `message || mask` as the interleaved message
-/// (with `log_batch_size = 1`), and performs Reed-Solomon encoding. The returned codeword is
-/// committed by sending it over a Merkle channel, like [`encode_interleaved`]'s.
+/// This is used for zero-knowledge FRI commitments. The function builds a mask of equal length to
+/// the input message, entry `p` being `mask(p)`, concatenates `message || mask` as the interleaved
+/// message (with `log_batch_size = 1`), and performs Reed-Solomon encoding. The returned codeword
+/// is committed by sending it over a Merkle channel, like [`encode_interleaved`]'s.
 ///
 /// ## Arguments
 ///
@@ -102,14 +101,14 @@ pub struct MaskedCodeword<P: PackedField, Data: Deref<Target = [P]> = Vec<P>> {
 ///   spec must have `log_batch_size == 1` and `log_msg_len - 1 == message.log_len()`.
 /// * `ntt` - the additive NTT for Reed-Solomon encoding
 /// * `message` - the raw message to encode (not doubled)
-/// * `rng` - cryptographic RNG for mask generation
+/// * `mask` - the mask entry at each position; the caller derives it from the proof's randomness
 /// * `alloc` - the allocator the mask, the codeword, and the concatenation temporary are drawn from
 pub fn encode_masked<F, P, NTT, A>(
 	params: &FRIParams<F>,
 	oracle_index: usize,
 	ntt: &NTT,
 	message: FieldSlice<'_, P>,
-	mut rng: impl CryptoRng,
+	mask: impl Fn(u64) -> F + Sync,
 	alloc: &A,
 ) -> MaskedCodeword<P, A::Vec<P>>
 where
@@ -129,13 +128,24 @@ where
 		"encode_masked requires the oracle's message dimension to match the message length"
 	);
 
-	// Generate random mask of equal length to message.
+	// The mask, of equal length to the message. Lanes past the message length stay zero.
 	let log_len = message.log_len();
 	let packed_len = 1usize << log_len.saturating_sub(P::LOG_WIDTH);
 
-	let gen_mask_scope = tracing::debug_span!("Generate random mask").entered();
-	let mask_values =
-		par_rand::<StdRng, _, _>(packed_len, &mut rng, P::random).collect_into_alloc_vec(alloc);
+	let gen_mask_scope = tracing::debug_span!("Generate mask").entered();
+	let mask_values = (0..packed_len)
+		.into_par_iter()
+		.map(|i| {
+			P::from_scalars((0..P::WIDTH).map(|lane| {
+				let position = i * P::WIDTH + lane;
+				if position >> log_len == 0 {
+					mask(position as u64)
+				} else {
+					F::ZERO
+				}
+			}))
+		})
+		.collect_into_alloc_vec(alloc);
 	let mask = FieldBuffer::new(log_len, mask_values);
 	drop(gen_mask_scope);
 
@@ -207,8 +217,14 @@ mod tests {
 
 		let message = random_field_buffer::<P>(&mut rng, log_dim);
 
-		let output: MaskedCodeword<P> =
-			encode_masked(&params, 0, &ntt, message.as_view(), &mut rng, &GlobalAllocator);
+		let output: MaskedCodeword<P> = encode_masked(
+			&params,
+			0,
+			&ntt,
+			message.as_view(),
+			|p| B128::new(p.into()),
+			&GlobalAllocator,
+		);
 
 		// Verify mask has correct dimensions.
 		assert_eq!(output.mask.log_len(), log_dim);

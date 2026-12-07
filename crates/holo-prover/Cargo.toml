@@ -1,0 +1,13 @@
+[package]
+name = "binius-holo-prover"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+binius-field = { path = "../field" }
+binius-ip-prover = { path = "../ip-prover" }
+binius-math = { path = "../math" }
+binius-utils = { path = "../utils" }

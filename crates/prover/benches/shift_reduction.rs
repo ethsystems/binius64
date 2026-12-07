@@ -8,11 +8,9 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::{Field, Ghash128b, Random, Rijndael8b, arch::OptimalPackedB128};
+use binius_field::{Field, Ghash128b, Random, arch::OptimalPackedB128};
 use binius_frontend::{CircuitBuilder, Wire};
-use binius_math::{
-	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::EvaluationDomain,
-};
+use binius_math::multilinear::eq::eq_ind_partial_eval;
 use binius_prover::{
 	fold_word::BitAxisFolder,
 	protocols::shift::{
@@ -102,8 +100,10 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 			.map(F::new)
 			.collect::<Vec<_>>();
 
-		// Sample univariate eval point — shared across the operators.
-		let r_zhat_prime = F::random(&mut rng);
+		// Sample the bit point — shared across the operators.
+		let r_i = (0..Word::LOG_BITS)
+			.map(|_| F::random(&mut rng))
+			.collect::<Vec<_>>();
 
 		// SHA256 has no IMUL or BMUL constraints, so those evals are zero, exactly as the real
 		// prover/verifier synthesize them (`prove.rs` / `verify.rs` `None` branch).
@@ -116,11 +116,10 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 		.concat();
 		let claims = || OperandClaims {
 			r_x: r_x.clone(),
-			r_zhat_prime,
+			r_i: r_i.clone(),
 			evals: operand_claims.clone(),
 		};
 		let key_collection = KeyCollection::build(&cs, InoutSegment::Public);
-		let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 
 		let mut group = c.benchmark_group(format!(
 			"shift_reduction_log2_{log_message_len_bytes}_bytes_{message_len_bytes}"
@@ -138,7 +137,6 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 					value_vec.public(),
 					value_vec.non_public(),
 					claims(),
-					&subspace,
 					&mut prover_transcript,
 					&alloc,
 				)
@@ -153,7 +151,6 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 			value_vec.public(),
 			value_vec.non_public(),
 			claims(),
-			&subspace,
 			&mut prover_transcript,
 			&&BufferPool::new(),
 		);
@@ -194,15 +191,16 @@ fn bench_shift_phases(c: &mut Criterion) {
 	let r_x = (0..log_constraint_point(&cs) as u128)
 		.map(F::new)
 		.collect::<Vec<_>>();
-	// `r_zhat_prime` is shared across the operators.
-	let r_zhat_prime = F::random(&mut rng);
+	// The bit point `r_i` is shared across the operators.
+	let r_i = (0..Word::LOG_BITS)
+		.map(|_| F::random(&mut rng))
+		.collect::<Vec<_>>();
 
 	let key_collection = KeyCollection::build(&cs, InoutSegment::Public);
 	// The phase functions take each segment as the circuit declares it: `build_g` zips the
 	// words with their key ranges, and each fold pads to `log2_ceil(len)` variables.
 	let public_words = value_vec.public();
 	let hidden_words = value_vec.non_public();
-	let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 
 	// Prepare the operator data. Sampling is cheap and not part of any benched phase, so a
 	// throwaway transcript stands in for the proving one and yields realistic-magnitude data.
@@ -210,7 +208,7 @@ fn bench_shift_phases(c: &mut Criterion) {
 	// (`prove.rs` `None` branch).
 	let prepared = OperandClaims {
 		r_x,
-		r_zhat_prime,
+		r_i,
 		evals: [
 			vec![F::random(&mut rng)],
 			vec![F::random(&mut rng); 3],
@@ -246,7 +244,8 @@ fn bench_shift_phases(c: &mut Criterion) {
 	};
 
 	let g = build_combined_g();
-	let oblong_weights = subspace.lagrange_evals_buffer(prepared.r_zhat_prime);
+	let oblong_weights = eq_ind_partial_eval::<F>(&prepared.r_i);
+
 	let Phase1Output {
 		r_j,
 		inner: inner_shift,

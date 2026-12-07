@@ -14,6 +14,6 @@ pub enum Error {
 		/// Number of zero bits the verifier required.
 		bits: usize,
 		/// Bits the transcript actually sampled after observing the prover's nonce.
-		sampled: u32,
+		sampled: u64,
 	},
 }

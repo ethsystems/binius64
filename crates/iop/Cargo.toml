@@ -20,3 +20,9 @@ getset.workspace = true
 itertools.workspace = true
 thiserror.workspace = true
 
+
+[features]
+# `PcsParams::with_test_grinds`: small grind vectors for KATs (KATs outside this workspace, as a dev-dependency
+# only; its KAT `test_grinds_stays_out_of_production_builds` checks that no normal build enables it).
+# Never enabled by a verifier build.
+test-grinds = []

@@ -29,3 +29,8 @@ tracing.workspace = true
 binius-math = { path = "../math", features = ["test-utils"] }
 rand.workspace = true
 itertools.workspace = true
+
+[features]
+# `ZKVerifier::with_test_grinds` (binius-iop `PcsParams::with_test_grinds`): KATs only, never a
+# verifier build.
+test-grinds = ["binius-iop/test-grinds"]

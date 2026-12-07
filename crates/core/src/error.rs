@@ -67,6 +67,8 @@ pub enum ConstraintSystemError {
 	},
 	#[error("more invocations reach chip #{chip_id} than a usize can count")]
 	TooManyInstances { chip_id: usize },
+	#[error("the hiding trace layout does not hold: {0}")]
+	ZkLayout(&'static str),
 }
 
 /// Names the chip of an M4 system that a diagnostic is about: `chip #3`, or `the main chip`.

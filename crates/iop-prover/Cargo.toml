@@ -19,11 +19,17 @@ binius-ip-prover = { path = "../ip-prover" }
 binius-math = { path = "../math" }
 binius-transcript = { path = "../transcript" }
 binius-utils = { path = "../utils" }
+binius-holo-prover = { path = "../holo-prover" }
+bytemuck.workspace = true
 digest.workspace = true
+getrandom.workspace = true
 getset.workspace = true
 itertools.workspace = true
 rand.workspace = true
+sha3 = { workspace = true, features = ["zeroize"] }
+thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -35,6 +41,9 @@ sha2.workspace = true
 
 [features]
 default = []
+# `PcsProverChannel::with_kat_mutation` and `PcsParams::with_test_grinds`: KATs only
+# (KATs outside this workspace). Never enabled by a production build.
+test-grinds = ["binius-iop/test-grinds"]
 
 [[bench]]
 name = "binary_merkle_tree"

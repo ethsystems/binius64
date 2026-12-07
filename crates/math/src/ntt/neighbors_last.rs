@@ -577,6 +577,49 @@ impl<DC> NeighborsLastSingleThread<DC> {
 	}
 }
 
+impl<DC: DomainContext> NeighborsLastSingleThread<DC> {
+	/// Runs one block of a larger forward transform.
+	///
+	/// `data` is block `block` of layer `layer` of a transform over `2^(data.log_len() + layer)`
+	/// elements. This applies that transform's layers `layer..layer + data.log_len() - skip_late`
+	/// to the block, with the twiddles of the larger transform. Blocks of one layer do not interact
+	/// in later layers, so a caller can produce a long codeword one coset at a time.
+	///
+	/// ## Preconditions
+	///
+	/// * `P::LOG_WIDTH < data.log_len()`
+	/// * `block < 2^layer`
+	/// * `skip_late <= data.log_len()`
+	/// * `layer + data.log_len() - skip_late <= self.log_domain_size()`
+	pub fn forward_transform_block<P: PackedField<Scalar = DC::Field>>(
+		&self,
+		mut data: FieldSliceMut<'_, P>,
+		layer: usize,
+		block: usize,
+		skip_late: usize,
+	) {
+		let log_d = data.log_len();
+		assert!(P::LOG_WIDTH < log_d, "precondition: the block must span two packed elements");
+		assert!(block < 1 << layer, "precondition: block must be below 2^layer");
+		assert!(skip_late <= log_d, "precondition: skip_late must be at most data.log_len()");
+		let layer_end = layer + log_d - skip_late;
+		assert!(
+			layer_end <= self.domain_context.log_domain_size(),
+			"precondition: the domain must hold the twiddles of every layer run"
+		);
+
+		forward_depth_first(
+			&self.domain_context,
+			data.as_mut(),
+			log_d,
+			layer,
+			block,
+			layer..layer_end,
+			self.log_base_len.max(P::LOG_WIDTH + 1),
+		);
+	}
+}
+
 impl<DC: DomainContext> AdditiveNTT for NeighborsLastSingleThread<DC> {
 	type Field = DC::Field;
 

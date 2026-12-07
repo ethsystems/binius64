@@ -1,5 +1,8 @@
 [workspace]
 members = ["crates/*"]
+# The M4 batched prover and verifier run upstream's front end, which our patches replace; the
+# patched build does not use them.
+exclude = ["crates/m4-prover", "crates/m4-verifier", "crates/examples"]
 resolver = "2"
 
 [workspace.package]
@@ -99,6 +102,7 @@ tracing-forest = { version = "0.3.1", features = ["ansi", "env-filter"] }
 trybuild = "1.0"
 uninit = "0.6.2"
 ureq = "3.1"
+zeroize = { version = "1.9.1", default-features = false }
 
 [workspace.lints]
 rust.rust_2018_idioms = { level = "deny", priority = -1 }
